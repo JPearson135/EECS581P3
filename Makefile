@@ -3,6 +3,7 @@ CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2
 DEBUGFLAGS = -std=c++17 -Wall -Wextra -g -O0 -fsanitize=address,undefined
 
 FLTK_CONFIG ?= fltk-config
+CURL_CONFIG ?= $(shell command -v curl-config 2>/dev/null || { p="$$(brew --prefix curl 2>/dev/null)"; test -x "$$p/bin/curl-config" && echo "$$p/bin/curl-config"; })
 OPENSSL_PREFIX ?= $(shell brew --prefix openssl@3 2>/dev/null)
 ifneq ($(OPENSSL_PREFIX),)
   CPPFLAGS += -I$(OPENSSL_PREFIX)/include
@@ -31,7 +32,14 @@ ifneq ($(filter-out $(NO_FLTK_GOALS),$(if $(MAKECMDGOALS),$(MAKECMDGOALS),all)),
   ifeq ($(shell command -v $(FLTK_CONFIG) 2>/dev/null),)
     $(error FLTK was not found. Install it first: see "Build and run" in README.md)
   endif
+  ifeq ($(strip $(CURL_CONFIG)),)
+    $(error libcurl development files were not found. Install libcurl (for Ubuntu/WSL: sudo apt install libcurl4-openssl-dev); see "Dependencies" in README.md)
+  endif
   FLTK_CXXFLAGS := $(shell $(FLTK_CONFIG) --cxxflags)
+  CURL_CXXFLAGS := $(shell $(CURL_CONFIG) --cflags)
+  CURL_LDFLAGS := $(shell $(CURL_CONFIG) --libs)
+  CPPFLAGS += $(CURL_CXXFLAGS)
+  LDLIBS += $(CURL_LDFLAGS)
   ifeq ($(PLATFORM),windows)
     ifeq ($(STATIC),0)
       FLTK_LDFLAGS := $(shell $(FLTK_CONFIG) --use-images --ldflags) -mwindows
@@ -152,6 +160,10 @@ test-all: test-security test-wallet test-passwords test-backup test
 check-deps:
 	@echo "Compiler: $$($(CXX) --version | head -n 1)"
 	@echo "FLTK:     $$($(FLTK_CONFIG) --version)"
+	@echo "libcurl:  $$($(CURL_CONFIG) --version)"
+	@printf '#include <curl/curl.h>\nint main(){return 0;}\n' | $(CXX) $(CPPFLAGS) $(CURL_CXXFLAGS) -x c++ -fsyntax-only - 2>/dev/null \
+	  && echo "libcurl headers: OK" \
+	  || { echo "libcurl headers: NOT FOUND. Install the libcurl development package; see 'Dependencies' in README.md"; exit 1; }
 	@printf '#include <openssl/opensslv.h>\n#include <openssl/core_names.h>\nOPENSSL_VERSION_TEXT\n' | $(CXX) $(CPPFLAGS) -E -x c++ - 2>/dev/null | tail -n 1 | sed 's/^/OpenSSL:   /' ; \
 	printf '#include <openssl/evp.h>\n#include <openssl/core_names.h>\nint main(){return 0;}\n' | $(CXX) $(CPPFLAGS) -x c++ -fsyntax-only - 2>/dev/null \
 	  && echo "OpenSSL 3.x headers: OK" \

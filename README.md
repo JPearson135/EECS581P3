@@ -4,7 +4,7 @@ The goal of this program is to create a digital wallet with an authenticator app
 
 ## Dependencies (read this first)
 
-You need four things installed. Nothing else. **Do not add a new dependency without a written decision**
+You need five things installed. Nothing else. **Do not add a new dependency without a written decision**
 (see the documentation file); every extra library is extra code an attacker can use.
 
 | Tool | What it is for | Needed version |
@@ -12,7 +12,12 @@ You need four things installed. Nothing else. **Do not add a new dependency with
 | C++ compiler and `make` | builds the program | a compiler that supports C++17 (g++ 9+ or clang) |
 | FLTK | draws the windows | 1.3 or 1.4 (`fltk-config` must work) |
 | **OpenSSL** | all encryption (scrypt, HKDF, AES-256-GCM, random numbers) | **3.0 or newer** |
+| **libcurl** | checks whether a password appears in known breaches | development headers and `curl-config` |
 | git | version control | any |
+
+**Dependency decision:** the password-breach check uses libcurl to query the Pwned Passwords range API.
+It sends only the first five characters of the password's SHA-1 hash, not the password or full hash.
+libcurl is already used by the source code and is listed here so clean builds install and link it explicitly.
 
 **OpenSSL must be 3.0 or newer.** Our code uses functions that only exist from 3.0 on. With an older
 OpenSSL (for example 1.1.1, which comes with Ubuntu 20.04) the build stops with an error about
@@ -26,13 +31,13 @@ After installing (steps below), run this in the project folder:
 make check-deps
 ```
 
-It prints your compiler, FLTK and OpenSSL versions and tells you plainly if something is missing or too old.
+It prints your compiler, FLTK, libcurl and OpenSSL versions and tells you plainly if something is missing or too old.
 
 ### Mac
 
 1. Compiler tools: `xcode-select --install`
 2. Homebrew (skip if you have `brew`): see https://brew.sh
-3. Libraries: `brew install fltk openssl@3`
+3. Libraries: `brew install fltk openssl@3 curl`
 
 The Makefile finds Homebrew's OpenSSL by itself (it asks `brew --prefix openssl@3`). The OpenSSL that ships
 with macOS is NOT used and cannot be used.
@@ -46,23 +51,23 @@ The program uses Linux/Mac system calls, so on Windows it runs inside WSL (Ubunt
 2. Open the Ubuntu app and run:
    ```
    sudo apt update
-   sudo apt install build-essential git libfltk1.3-dev libssl-dev
+   sudo apt install build-essential git libfltk1.3-dev libssl-dev libcurl4-openssl-dev
    ```
 3. Keep the project inside the Linux home folder (for example `~/EECS581P3`), not under `/mnt/c/...`.
    The data folder needs Linux file permissions, which Windows drives do not provide.
 
 ### Linux
 
-- Ubuntu / Debian: `sudo apt update && sudo apt install build-essential git libfltk1.3-dev libssl-dev`
-- Fedora: `sudo dnf install gcc-c++ make git fltk-devel openssl-devel`
-- Arch: `sudo pacman -S base-devel git fltk openssl`
+- Ubuntu / Debian: `sudo apt update && sudo apt install build-essential git libfltk1.3-dev libssl-dev libcurl4-openssl-dev`
+- Fedora: `sudo dnf install gcc-c++ make git fltk-devel openssl-devel libcurl-devel`
+- Arch: `sudo pacman -S base-devel git fltk openssl curl`
 
 (Ubuntu and WSL are the ones the team has used. The Fedora and Arch lines are the usual package names; run
 `make check-deps` to confirm.)
 
 ### Updating dependencies
 
-1. Update: Mac `brew update && brew upgrade fltk openssl@3` | Ubuntu/WSL `sudo apt update && sudo apt upgrade` | Fedora `sudo dnf upgrade` | Arch `sudo pacman -Syu`
+1. Update: Mac `brew update && brew upgrade fltk openssl@3 curl` | Ubuntu/WSL `sudo apt update && sudo apt upgrade` | Fedora `sudo dnf upgrade` | Arch `sudo pacman -Syu`
 2. Check: `make check-deps`
 3. **Rebuild everything from scratch:** `make clean && make all`. (Old build files were made against the old
    libraries and must not be reused.)

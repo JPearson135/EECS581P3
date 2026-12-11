@@ -157,7 +157,7 @@ Menu authMenu(Authenticator& auth) {
             std::string detail = account.email;
             if (!account.phone.empty()) detail += (detail.empty() ? "" : "   ·   ") + account.phone;
             list.rows.push_back({account.name, detail, {}, false,
-                                 account.name + " " + account.email + " " + account.phone});
+                                 account.name + " " + account.email + " " + account.phone, {}, {}});
         }
         return list;
     });

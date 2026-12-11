@@ -39,10 +39,6 @@ bool sameName(std::string_view a, std::string_view b) {
     return true;
 }
 
-bool isAlnum(char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-
 // Overwrites secret bytes so they do not linger in memory.
 void wipeBytes(std::vector<std::uint8_t>& bytes) {
     volatile std::uint8_t* p = bytes.empty() ? nullptr : bytes.data();

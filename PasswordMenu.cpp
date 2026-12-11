@@ -1,14 +1,11 @@
 // PasswordMenu.cpp - UI menu for the Password Manager feature.
 #include "PasswordMenu.hpp"
-#include <FL/Fl.H>
-#include <FL/Fl_Window.H>
 #include <charconv>
 #include <exception>
 #include <functional>
 #include <optional>
 #include <openssl/crypto.h>
 #include <string>
-#include <utility>
 
 namespace ui {
 namespace {
@@ -62,54 +59,6 @@ PasswordSubmit entrySubmit(passwords::PasswordManager& manager,
         }
         return PasswordFormError{0, "Could not add this entry."};
     };
-}
-
-bool containsText(const std::string& text, const std::string& query) {
-    auto lower = [](unsigned char c) {
-        return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c - 'A' + 'a') : c;
-    };
-    if (query.empty()) return true;
-    if (query.size() > text.size()) return false;
-    for (std::size_t i = 0; i + query.size() <= text.size(); ++i) {
-        std::size_t j = 0;
-        while (j < query.size() && lower(static_cast<unsigned char>(text[i + j])) ==
-                                   lower(static_cast<unsigned char>(query[j])))
-            ++j;
-        if (j == query.size()) return true;
-    }
-    return false;
-}
-
-bool matches(const passwords::EntrySummary& entry, const std::string& query) {
-    return containsText(entry.site, query) || containsText(entry.username, query) ||
-           containsText(entry.notes, query);
-}
-
-std::optional<passwords::EntrySummary> pickEntry(
-        const passwords::PasswordManager& manager, const std::string& title,
-        const std::string& query = "") {
-    std::vector<passwords::EntrySummary> entries;
-    for (const auto& entry : manager.list())
-        if (matches(entry, query)) entries.push_back(entry);
-    if (entries.empty()) {
-        showMessage(query.empty() ? "There are no saved entries yet. Choose \"Add entry\" first."
-                                  : "No password entries matched that search.");
-        return std::nullopt;
-    }
-
-    std::optional<passwords::EntrySummary> chosen;
-    Menu picker(title, "Cancel");
-    for (const auto& entry : entries) {
-        const auto copy = entry;
-        picker.add(copy.site + "    " + copy.username, [&chosen, copy] {
-            chosen = copy;
-            if (Fl_Window* top = Fl::first_window()) top->hide();
-        });
-    }
-    Menu host("Password Manager");
-    host.addSubmenu(title, std::move(picker));
-    host.invoke(0);
-    return chosen;
 }
 
 void editEntry(passwords::PasswordManager& manager, const passwords::EntrySummary& entry) {
