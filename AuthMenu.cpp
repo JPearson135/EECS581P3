@@ -1,11 +1,9 @@
 // AuthMenu.cpp - UI menu for the Authenticator feature.
 #include "AuthMenu.hpp"
-#include <FL/Fl.H>
-#include <FL/Fl_Window.H>
+#include <ctime>
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -79,69 +77,35 @@ void addAccountScreen(Authenticator& auth) {
     addAuthenticatorAccountForm(submitAccount(auth));
 }
 
-}  // namespace
+void showCodeScreen(Authenticator& auth, const std::string& name) {
+    if (!ready(auth)) return;
+    guarded([&] {
+        showTimedMessage([&](std::time_t now) -> std::string {
+            if (!auth.loaded()) return {};
+            const auto code = auth.currentCode(name, now);
+            if (!code) return "That account could not be found.";
 
-// Lets the user choose one account. Returns its name, or nothing if they cancel or there are none.
-std::optional<std::string> pickAccount(const Authenticator& auth, const std::string& title) {
-    const auto accounts = auth.list();
-    if (accounts.empty()) {
-        showMessage("There are no saved accounts yet. Choose \"Add account\" first.");
-        return std::nullopt;
-    }
-    std::optional<std::string> chosen;
-    Menu picker(title, "Cancel");
-    for (const AuthSummary& account : accounts) {
-        const std::string name = account.name;
-        const std::string contact = account.email.empty() ? account.phone : account.email;
-        picker.add(name + "    " + contact, [&chosen, name] {
-            chosen = name;
-            // Closing the picker: it is the top window while it is open.
-            if (Fl_Window* top = Fl::first_window()) top->hide();
+            const int remaining = Authenticator::secondsRemaining(now);
+            return "Code for \"" + name + "\":\n\n" + code->substr(0, 3) + " " + code->substr(3) +
+                   "\n\nExpires in " + std::to_string(remaining) +
+                   (remaining == 1 ? " second." : " seconds.");
         });
-    }
-    // Same trick as the card picker: a submenu opens as a small dialog, so wrap the picker in a
-    // throwaway parent and "invoke" it.
-    Menu host("Authenticator");
-    host.addSubmenu(title, std::move(picker));
-    host.invoke(0);
-    return chosen;
-}
-void showCodeScreen(Authenticator& auth) {
-    if (!ready(auth)) return;
-    guarded([&] {
-        const auto name = pickAccount(auth, "Show code");
-        if (!name) return;
-
-        // Take the time once so the code and the countdown always agree.
-        const std::time_t now = std::time(nullptr);
-        const auto code = auth.currentCode(*name, now);
-        if (!code) {
-            showMessage("That account could not be found.");
-            return;
-        }
-
-        // Display as "123 456" for readability.
-        const std::string shown = code->substr(0, 3) + " " + code->substr(3);
-        showMessage("Code for \"" + *name + "\":\n\n" + shown + "\n\nExpires in " +
-                    std::to_string(Authenticator::secondsRemaining(now)) + " seconds.");
     });
 }
-void removeAccountScreen(Authenticator& auth) {
-    if (!ready(auth)) return;
+
+void removeAccountScreen(Authenticator& auth, const std::string& name) {
+    if (!ready(auth) || !confirm("Delete \"" + name + "\"? This cannot be undone.")) return;
     guarded([&] {
-        const auto name = pickAccount(auth, "Delete account");
-        if (!name) return;
-        if (!confirm("Delete \"" + *name + "\"? This cannot be undone.")) return;
-        if (auth.removeAccount(*name)) showMessage("Account deleted.");
+        if (!auth.removeAccount(name)) showMessage("That account could not be found.");
     });
 }
+
+}  // namespace
 
 Menu authMenu(Authenticator& auth) {
     Menu menu("Authenticator");
     Authenticator* a = &auth;
     menu.addPlus("Add account", [a] { addAccountScreen(*a); });
-    menu.add("Show codes", [a] { showCodeScreen(*a); });
-    menu.add("Delete account", [a] { removeAccountScreen(*a); });
     // Show account labels and contacts, but never the secret.
     menu.enableListSearch();
     menu.setList([a] {
@@ -156,8 +120,10 @@ Menu authMenu(Authenticator& auth) {
         for (const AuthSummary& account : a->list()) {
             std::string detail = account.email;
             if (!account.phone.empty()) detail += (detail.empty() ? "" : "   ·   ") + account.phone;
-            list.rows.push_back({account.name, detail, {}, false,
-                                 account.name + " " + account.email + " " + account.phone, {}, {}});
+            list.rows.push_back({account.name, detail,
+                                 [a, name = account.name] { showCodeScreen(*a, name); }, false,
+                                 account.name + " " + account.email + " " + account.phone, {},
+                                 [a, name = account.name] { removeAccountScreen(*a, name); }});
         }
         return list;
     });

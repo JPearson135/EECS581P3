@@ -7,6 +7,7 @@
 #include "Passwords.hpp"
 #include "PasswordCheck.hpp"
 #include <ctime>
+#include <chrono>
 #include <openssl/crypto.h>
 #include <FL/Fl.H>
 #include <FL/Fl_Box.H>
@@ -245,6 +246,7 @@ public:
                  int spacing = 0, Fl_Font font = FL_HELVETICA, bool scale = true)
         : Fl_Widget(x, y, w, h), text_(text), size_(size), color_(color), spacing_(spacing),
                     font_(font), scale_(scale) {}
+    void setText(std::string text) { text_ = std::move(text); }
     void draw() override {
                 fl_font(font_, scale_ ? scaledText(*this, size_) : size_);
         fl_color(color_);
@@ -874,7 +876,14 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
             std::string_view initial = "", bool allowReveal = false, bool readOnly = false,
             bool cardNumber = false, bool expiry = false, const std::string& iconPath = "",
             CardStarControl* star = nullptr, const std::function<void()>* editAction = nullptr,
-            const std::function<void()>* revealAction = nullptr) {
+            const std::function<void()>* revealAction = nullptr,
+            const TimedMessage* refresh = nullptr) {
+    using namespace std::chrono;
+    auto lastTick = floor<seconds>(system_clock::now());
+    std::string liveText;
+    if (refresh) liveText = (*refresh)(system_clock::to_time_t(lastTick));
+    const auto& content = refresh ? liveText : message;
+    if (refresh && content.empty()) return false;
     Fl_PNG_Image hiddenImage("hidden", hiddenIcon, sizeof(hiddenIcon));
     Fl_PNG_Image visibleImage("visible", visibleIcon, sizeof(visibleIcon));
     // keep four physical pixels per logical pixel for crisp retina rendering.
@@ -889,7 +898,7 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
     const int width = 480, pad = 40, inner = width - 2 * pad;
     const bool hasIcon = !iconPath.empty();
     const int messageWidth = hasIcon ? inner - 112 : inner;
-    const int messageH = textHeight(message, messageWidth, 15);
+    const int messageH = textHeight(content, messageWidth, 15);
     const int messageAreaH = std::max(messageH, hasIcon ? 56 : messageH);
     const bool hidden = kind == Kind::Hidden || kind == Kind::SavedPassword;
     const bool input = kind == Kind::Text || hidden;
@@ -907,7 +916,7 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
     new Dot(pad, 41);
     new Text(pad + 18, 32, inner, 24, "DIGIWALLET", 12, textColor(), 4, FL_HELVETICA_BOLD);
     int y = 32 + 16 + 28;
-    new Text(pad, y, messageWidth, messageH + 4, message, 15, mutedColor());
+    auto* body = new Text(pad, y, messageWidth, messageH + 4, content, 15, mutedColor());
     std::unique_ptr<Fl_Image> messageIcon;
     if (hasIcon) {
         messageIcon = loadCardLogo(iconPath, 96, 56);
@@ -1054,7 +1063,23 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
     centre(dialog);
     dialog.show();
     if (field) field->take_focus();
-    while (dialog.shown()) Fl::wait();
+    while (dialog.shown()) {
+        if (!refresh) {
+            Fl::wait();
+            continue;
+        }
+        // wait for the next wall-clock second without leaving a timer behind on close
+        const auto now = system_clock::now();
+        const auto tick = floor<seconds>(now);
+        if (tick != lastTick) {
+            lastTick = tick;
+            auto updated = (*refresh)(system_clock::to_time_t(tick));
+            if (updated.empty()) break;
+            body->setText(std::move(updated));
+            dialog.redraw();
+        }
+        Fl::wait(duration<double>(tick + seconds(1) - now).count());
+    }
     return accepted;
 }
 
@@ -1729,6 +1754,11 @@ void clearIdleLock() {
     idleCallback = nullptr;
     if (Fl::event_dispatch() == dispatchEvent) Fl::event_dispatch(previousEventDispatch);
     previousEventDispatch = nullptr;
+}
+
+void showTimedMessage(const TimedMessage& refresh) {
+    prompt(Kind::Message, "", nullptr, "", false, false, false, false, "",
+           nullptr, nullptr, nullptr, &refresh);
 }
 
 void showMessage(const std::string& text, const std::string& iconPath) {

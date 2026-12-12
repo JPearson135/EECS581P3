@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <ctime>
 #include <functional>
 #include <memory>
 #include <string>
@@ -33,6 +34,9 @@ bool unlockScreen(const std::function<bool(const std::string&)>& unlock);
 void init();
 void setIdleLock(int seconds, std::function<void()> onIdle);
 void clearIdleLock();
+// refresh once per second while open and close on an empty message
+using TimedMessage = std::function<std::string(std::time_t)>;
+void showTimedMessage(const TimedMessage& refresh);
 void showMessage(const std::string& text, const std::string& iconPath = "");
 // let the caller supply separate actions for starring, editing, and revealing
 void showCardDetails(const std::string& text, const std::string& iconPath,
