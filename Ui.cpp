@@ -504,7 +504,7 @@ public:
     }
 
     int handle(int event) override {
-        if (event == FL_PUSH && Fl::event_button() == FL_LEFT_MOUSE) {
+        if (drop && event == FL_PUSH && Fl::event_button() == FL_LEFT_MOUSE) {
             pressed_ = true;
             Fl::add_timeout(0.5, beginHold, this);
             return 1;
@@ -864,18 +864,18 @@ void centre(Fl_Window& window) {
 enum class Kind { Message, Confirm, Text, Hidden, SavedPassword };
 
 // One themed modal dialog used for every message and question.
-struct CardStarControl {
+struct StarControl {
     bool starred;
     const std::function<bool(bool)>& save;
-    const std::function<void()>& edit;
-    const std::function<void()>& reveal;
-    const char* revealLabel;
+    std::function<void()> edit;
+    std::function<void()> reveal;
+    const char* revealLabel = nullptr;
 };
 
 bool prompt(Kind kind, const std::string& message, std::string* value,
             std::string_view initial = "", bool allowReveal = false, bool readOnly = false,
             bool cardNumber = false, bool expiry = false, const std::string& iconPath = "",
-            CardStarControl* star = nullptr, const std::function<void()>* editAction = nullptr,
+            StarControl* star = nullptr, const std::function<void()>* editAction = nullptr,
             const std::function<void()>* revealAction = nullptr,
             const TimedMessage* refresh = nullptr) {
     using namespace std::chrono;
@@ -892,7 +892,7 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
     std::unique_ptr<Fl_Image> visibleDisplay = makeIcon(visibleImage, 104);
     auto emptyStar = star ? loadCardLogo("Assets/star_empty.png", 22, 22) : nullptr;
     auto filledStar = star ? loadCardLogo("Assets/star_full.png", 22, 22) : nullptr;
-    const bool hasEdit = star || (editAction && revealAction);
+    const bool hasEdit = (star && star->edit) || (editAction && revealAction);
     auto editGrey = hasEdit ? loadCardLogo("Assets/edit_grey.png", 22, 22) : nullptr;
     auto editGold = hasEdit ? loadCardLogo("Assets/edit_gold.png", 22, 22) : nullptr;
     const int width = 480, pad = 40, inner = width - 2 * pad;
@@ -995,12 +995,14 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
         };
         auto* toggle = new StarButton(pad, y, 40, 30);
         toggle->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-        // edit and reveal are explicit actions while ok closes the details dialog
-        auto* edit = new IconHoverButton(pad + 32, y, 30, 30, editGrey.get(), editGold.get());
-        edit->tooltip("Edit");
-        edit->callback(trampoline, bindings.add([star, win] { win->hide(); star->edit(); }));
-        auto* reveal = new LinkButton(pad + 80, y, 112, 30, star->revealLabel, false);
-        reveal->callback(trampoline, bindings.add(star->reveal));
+        if (star->edit && star->reveal) {
+            // edit and reveal are explicit actions while ok closes the details dialog
+            auto* edit = new IconHoverButton(pad + 32, y, 30, 30, editGrey.get(), editGold.get());
+            edit->tooltip("Edit");
+            edit->callback(trampoline, bindings.add([star, win] { win->hide(); star->edit(); }));
+            auto* reveal = new LinkButton(pad + 80, y, 112, 30, star->revealLabel, false);
+            reveal->callback(trampoline, bindings.add(star->reveal));
+        }
         auto* error = new Fl_Box(pad, y + 30, 240, 24);
         error->labelsize(13);
         error->labelcolor(accentColor());
@@ -1010,7 +1012,7 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
             toggle->image(image);
             toggle->copy_label(image ? nullptr : (star->starred ? "★" : "☆"));
             toggle->labelcolor(star->starred ? accentColor() : mutedColor());
-            toggle->tooltip(star->starred ? "Unstar card" : "Star card");
+            toggle->tooltip(star->starred ? "Remove from Favorites" : "Add to Favorites");
             dialog.redraw();
         };
         refreshStar();
@@ -1756,9 +1758,11 @@ void clearIdleLock() {
     previousEventDispatch = nullptr;
 }
 
-void showTimedMessage(const TimedMessage& refresh) {
+void showTimedMessage(const TimedMessage& refresh, bool starred,
+                      const std::function<bool(bool)>& saveStar) {
+    StarControl star{starred, saveStar, {}, {}};
     prompt(Kind::Message, "", nullptr, "", false, false, false, false, "",
-           nullptr, nullptr, nullptr, &refresh);
+           &star, nullptr, nullptr, &refresh);
 }
 
 void showMessage(const std::string& text, const std::string& iconPath) {
@@ -1769,7 +1773,7 @@ void showCardDetails(const std::string& text, const std::string& iconPath,
                      bool starred, const std::function<bool(bool)>& saveStar,
                      const std::function<void()>& edit, const std::function<void()>& reveal,
                      const char* revealLabel) {
-    CardStarControl star{starred, saveStar, edit, reveal, revealLabel};
+    StarControl star{starred, saveStar, edit, reveal, revealLabel};
     prompt(Kind::Message, text, nullptr, "", false, false, false, false, iconPath, &star);
 }
 
@@ -1837,6 +1841,10 @@ void Menu::addBottomIconAction(const std::string& label, Action action) {
 }
 
 void Menu::addSubmenu(const std::string& label, Menu submenu) {
+    // the authenticator registers its home actions when attached to the root menu
+    if (submenu.loadHomeAccounts_)
+        setHomeAccounts(std::move(submenu.loadHomeAccounts_), std::move(submenu.addHomeAccount_),
+                        std::move(submenu.moveHomeAccount_));
     items_.push_back({label, nullptr, std::make_shared<Menu>(std::move(submenu)), false, false});
 }
 
@@ -1849,7 +1857,14 @@ void Menu::setHomeCards(std::function<HomeCards()> load, Action add, Action view
     viewHomeCards_ = std::move(view);
 }
 
-void Menu::setHomePasswords(std::function<HomeCards()> load, Action add) {
+void Menu::setHomeAccounts(std::function<HomeCards()> load, Action add, MoveFavorite move) {
+    loadHomeAccounts_ = std::move(load);
+    addHomeAccount_ = std::move(add);
+    moveHomeAccount_ = std::move(move);
+}
+
+void Menu::setHomePasswords(std::function<HomeCards()> load, Action add, MoveFavorite move) {
+    moveHomePassword_ = std::move(move);
     loadHomePasswords_ = std::move(load);
     addHomePassword_ = std::move(add);
 }
@@ -1998,13 +2013,6 @@ void Menu::run() const {
     };
     searchButton->callback(trampoline, &openSearchBinding);
     BindingList homeBindings;
-    std::vector<FavoriteRow*> favoriteRows;
-    // map the pointer to a destination row using its current scrolled position
-    auto favoriteAt = [&](int y) {
-        for (std::size_t i = 0; i < favoriteRows.size(); ++i)
-            if (y < favoriteRows[i]->y() + favoriteRows[i]->h()) return i;
-        return favoriteRows.size() - 1;
-    };
     auto runHomeAction = [](Fl_Widget*, void* data) {
         // the action can rebuild the dashboard and discard its original binding
         auto action = static_cast<Binding*>(data)->fn;
@@ -2024,7 +2032,6 @@ void Menu::run() const {
                 child != searchButton && child != searchInput && child != clearSearch) delete child;
         }
         // release the old callbacks and logos after deleting the rows that reference them
-        favoriteRows.clear();
         homeBindings = BindingList{};
         homeLogos.clear();
         home->begin();
@@ -2033,6 +2040,7 @@ void Menu::run() const {
         // ask the controller for current favorites after any add, remove, or star changes
         HomeCards cards = loadHomeCards_();
         HomeCards passwords = loadHomePasswords_ ? loadHomePasswords_() : HomeCards{};
+        HomeCards accounts = loadHomeAccounts_ ? loadHomeAccounts_() : HomeCards{};
         const std::string query = searchInput->value();
         auto matches = [&](const HomeCard& entry) {
             return std::search(entry.searchText.begin(), entry.searchText.end(), query.begin(), query.end(),
@@ -2047,17 +2055,19 @@ void Menu::run() const {
         };
         filter(cards);
         filter(passwords);
+        filter(accounts);
         new Text(kMargin, 125, 400, 52, "Favorites", 36, textColor());
         // align the plus artwork with the favorites heading
-        if (cards.available || passwords.available) {
+        if (cards.available || passwords.available || accounts.available) {
             auto* add = new SearchButton(kMargin - 10, 174, 44, 44);
             add->color(bgColor());
             add->grey = addGrey.get();
             add->gold = addGold.get();
             add->image(addGrey.get());
-            add->tooltip("Add card or password");
+            add->tooltip("Add a card, password or authenticator account");
             add->callback(runHomeAction, homeBindings.add([&, canAddCard = cards.available,
-                                                            canAddPassword = passwords.available] {
+                                                            canAddPassword = passwords.available,
+                                                            canAddAccount = accounts.available] {
                 int selected = 0;
                 Menu choice("Add", "Cancel");
                 auto choose = [&](int value) {
@@ -2066,11 +2076,13 @@ void Menu::run() const {
                 };
                 if (canAddCard) choice.add("Add Card", [&] { choose(1); });
                 if (canAddPassword) choice.add("Add Password", [&] { choose(2); });
+                if (canAddAccount) choice.add("Add Authenticator Account", [&] { choose(3); });
                 Menu host("Favorites");
                 host.addSubmenu("Add", std::move(choice));
                 host.invoke(0);
                 if (selected == 1) addHomeCard_();
                 if (selected == 2) addHomePassword_();
+                if (selected == 3) addHomeAccount_();
                 refreshHome();
             }));
         }
@@ -2079,57 +2091,63 @@ void Menu::run() const {
         clearSearch->position(searchInput->x() + searchInput->w() - clearSearch->w(),
                               searchInput->y() - 5);
         int y = 238;
-        // use the wallet state to explain why there are no rows
-        if (cards.favorites.empty() && passwords.favorites.empty()) {
+        if (cards.favorites.empty() && passwords.favorites.empty() && accounts.favorites.empty()) {
             const char* message = !query.empty() ? "No favorites match your search."
-                : !cards.available && !passwords.available ? "Saved favorites are unavailable."
-                : cards.hasCards || passwords.hasCards ? "Star a card or password from its details to see it here."
-                                                       : "Add your first card or password to get started.";
+                : !cards.available && !passwords.available && !accounts.available ? "Saved favorites are unavailable."
+                : cards.hasCards || passwords.hasCards || accounts.hasCards ? "Select the star on an item to see it here."
+                                                                           : "Add your first item to get started.";
             new Text(kMargin, y, contentW, 52, message, 16, mutedColor());
         }
-        // reuse the scrollable row style and refresh after its details dialog returns
-        for (const auto& card : cards.favorites) {
-            auto* row = new FavoriteRow(kMargin, y, contentW, 60, card.label, y == 238);
-            const std::size_t from = favoriteRows.size();
-            favoriteRows.push_back(row);
-            row->preview = [&, from](int pointerY) {
-                if (searchInput->value()[0]) return;
-                // place the drop line above an earlier row or below a later row
-                const auto to = favoriteAt(pointerY);
-                for (std::size_t i = 0; i < favoriteRows.size(); ++i) {
-                    favoriteRows[i]->marker = i == to && to != from ? (to < from ? -1 : 1) : 0;
-                    favoriteRows[i]->redraw();
-                }
-            };
-            // save the new order only when the destination differs and rebuild the rows
-            row->drop = [&, from](int pointerY) {
-                const auto to = favoriteAt(pointerY);
-                if (!searchInput->value()[0] && from != to && moveHomeCard_) moveHomeCard_(from, to);
-                refreshHome();
-            };
-            if (!card.iconPath.empty()) {
-                homeLogos.push_back(loadCardLogo(card.iconPath, 50, 28));
-                row->image(homeLogos.back().get());
+        // each group owns its drop targets so indices match the feature's saved order
+        auto addGroup = [&](const HomeCards& group, const char* heading, MoveFavorite move) {
+            if (group.favorites.empty()) return;
+            if (heading) {
+                if (y != 238) y += 24;
+                new Text(kMargin, y, contentW, 24, heading, 15, mutedColor());
+                y += 32;
             }
-            row->callback(runHomeAction, homeBindings.add([&, open = card.open] { open(); refreshHome(); }));
-            y += 60;
-        }
-        // password favorites reuse their details flow without exposing stored secrets
-        if (!passwords.favorites.empty()) {
-            if (!cards.favorites.empty()) y += 24;
-            new Text(kMargin, y, contentW, 24, "Passwords", 15, mutedColor());
-            y += 32;
-            for (const auto& entry : passwords.favorites) {
-                auto* row = new Row(kMargin, y, contentW, 60, entry.label, false);
-                homeLogos.push_back(loadCardLogo("Assets/star_full.png", 18, 18));
-                row->image(homeLogos.back().get());
+            auto rows = std::make_shared<std::vector<FavoriteRow*>>();
+            auto target = [rows](int pointerY) {
+                for (std::size_t i = 0; i < rows->size(); ++i) {
+                    auto* row = (*rows)[i];
+                    if (pointerY >= row->y() && pointerY < row->y() + row->h()) return i;
+                }
+                return rows->size();
+            };
+            for (const auto& entry : group.favorites) {
+                auto* row = new FavoriteRow(kMargin, y, contentW, 60, entry.label, y == 238);
+                const auto from = rows->size();
+                rows->push_back(row);
+                if (move && query.empty() && group.favorites.size() > 1) {
+                    row->preview = [rows, target, from](int pointerY) {
+                        const auto to = target(pointerY);
+                        for (std::size_t i = 0; i < rows->size(); ++i) {
+                            auto* item = (*rows)[i];
+                            item->marker = i == to && to != from ? (to < from ? -1 : 1) : 0;
+                            item->redraw();
+                        }
+                    };
+                    row->drop = [&, rows, target, move, from](int pointerY) {
+                        const auto to = target(pointerY);
+                        if (!searchInput->value()[0] && to < rows->size() && from != to)
+                            move(from, to);
+                        refreshHome();
+                    };
+                }
+                if (!entry.iconPath.empty()) {
+                    homeLogos.push_back(loadCardLogo(entry.iconPath, 50, 28));
+                    row->image(homeLogos.back().get());
+                }
                 row->callback(runHomeAction, homeBindings.add([&, open = entry.open] {
                     open();
                     refreshHome();
                 }));
                 y += 60;
             }
-        }
+        };
+        addGroup(cards, nullptr, moveHomeCard_);
+        addGroup(passwords, "Passwords", moveHomePassword_);
+        addGroup(accounts, "Authenticator", moveHomeAccount_);
         // retain enough scroll extent to keep the field stationary as results shrink
         if (Fl::focus() == searchInput)
             new Fl_Box(kMargin, std::max(y, home->y() + home->h() + scrollY - 1), 1, 1);

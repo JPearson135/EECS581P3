@@ -126,7 +126,10 @@ void configurePasswordHome(Menu& menu, passwords::PasswordManager& manager) {
                                           [p, entry] { viewEntry(*p, entry); }, entry.site + " " + entry.username});
         }
         return home;
-    }, [p] { if (ready(*p)) addPasswordEntryForm(entrySubmit(*p)); });
+    }, [p] { if (ready(*p)) addPasswordEntryForm(entrySubmit(*p)); },
+       [p](std::size_t from, std::size_t to) {
+           guarded([&] { p->moveFavorite(from, to); });
+       });
 }
 
 Menu passwordMenu(passwords::PasswordManager& manager) {

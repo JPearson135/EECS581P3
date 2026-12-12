@@ -321,6 +321,27 @@ std::optional<security::SecretBytes> PasswordManager::revealPassword(std::string
 }
 
 // save preferences and edits through the feature layer with rollback on failure
+bool PasswordManager::moveFavorite(std::size_t from, std::size_t to) {
+    if (!loaded_) throw std::runtime_error("Passwords are not loaded");
+    std::vector<Entry*> slots;
+    for (auto& entry : entries_)
+        if (entry.starred) slots.push_back(&entry);
+    if (from >= slots.size() || to >= slots.size()) return false;
+    if (from == to) return true;
+
+    // move only starred entries and reverse the swaps if saving fails
+    auto move = [&](std::size_t start, std::size_t end) {
+        while (start != end) {
+            const auto next = start < end ? start + 1 : start - 1;
+            std::swap(*slots[start], *slots[next]);
+            start = next;
+        }
+    };
+    move(from, to);
+    try { save(); } catch (...) { move(to, from); throw; }
+    return true;
+}
+
 bool PasswordManager::setStarred(std::string_view site, std::string_view username, bool starred) {
     if (!loaded_) throw std::runtime_error("Password manager is locked");
     const int index = indexOf(site, username);

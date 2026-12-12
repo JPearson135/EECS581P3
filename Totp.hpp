@@ -43,6 +43,7 @@ struct AuthSummary {
     std::string name;
     std::string email;  // may be empty
     std::string phone;  // may be empty
+    bool starred = false;
 };
 
 enum class AuthLoadResult {
@@ -79,7 +80,9 @@ public:
     // is stored unless the result is Added). At least one of email / phone is required.
     AuthAddResult addAccount(const AuthAccount& account);
     bool removeAccount(const std::string& name);
-    // Name, email and phone of every account, sorted by name (ignoring capitals). Never the secret.
+    bool setStarred(const std::string& name, bool starred);
+    bool moveFavorite(std::size_t from, std::size_t to);
+    // favorites in saved order, then other accounts alphabetically
     // Throws std::runtime_error if load() has not succeeded.
     std::vector<AuthSummary> list() const;
 
@@ -108,7 +111,10 @@ private:
     bool hasName(std::string_view name) const;
     void save() const;
     security::SecretBytes serialize() const;
-    static std::optional<std::map<std::string, AuthAccount>> parse(const security::SecretBytes& plain);
+    static std::optional<std::map<std::string, AuthAccount>> parse(
+        const security::SecretBytes& plain, std::vector<std::string>& favorites);
+    void saveFavorites(std::vector<std::string> order);
+    std::vector<std::string> favorites_;
 
     security::KeyManager& keys_;
     storage::SecureFileStore& store_;

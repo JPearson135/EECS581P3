@@ -19,6 +19,7 @@ namespace {
 // The first bytes of the plaintext inside authenticator.enc. Lets us reject a file that
 // decrypts fine but is not an account list.
 constexpr char kMagic[] = "DWAUTH01";
+constexpr char kFavoriteMagic[] = "DWAUTH02";
 constexpr std::size_t kMagicSize = sizeof(kMagic) - 1;  // 8, without the trailing zero
 
 // True if the text contains an invisible control character (tab, newline, and so on).
@@ -260,6 +261,7 @@ AuthAddResult Authenticator::checkFields(const AuthAccount& account, std::string
 // The plaintext that gets encrypted (and therefore authenticated) looks like this:
 //   "DWAUTH01" | number of accounts (4 bytes) | for each account:
 //   name | email | phone | secret      (each one: length in 4 bytes, then the bytes)
+// DWAUTH02 appends a count followed by ordered length-prefixed favorite names
 // All 4-byte numbers are big-endian.
 
 // Accounts in memory -> one block of bytes (the format described above). This block is what gets encrypted.
@@ -271,9 +273,14 @@ security::SecretBytes Authenticator::serialize() const {
         total += 16 + a.name.size() + a.email.size() + a.phone.size() + a.secret.size();
     }
 
+    if (!favorites_.empty()) {
+        total += 4;
+        for (const auto& name : favorites_) total += 4 + name.size();
+    }
     security::SecretBytes out(total);
     unsigned char* p = out.data();
-    putBytes(p, reinterpret_cast<const unsigned char*>(kMagic), kMagicSize);
+    const auto* magic = favorites_.empty() ? kMagic : kFavoriteMagic;
+    putBytes(p, reinterpret_cast<const unsigned char*>(magic), kMagicSize);
     putU32(p, accounts.size());
     for (const auto& entry : accounts) {
         const AuthAccount& a = entry.second;
@@ -286,17 +293,27 @@ security::SecretBytes Authenticator::serialize() const {
         putU32(p, a.secret.size());
         putBytes(p, a.secret.data(), a.secret.size());
     }
+    if (!favorites_.empty()) {
+        putU32(p, favorites_.size());
+        for (const auto& name : favorites_) {
+            putU32(p, name.size());
+            putBytes(p, reinterpret_cast<const unsigned char*>(name.data()), name.size());
+        }
+    }
     return out;
 }
 
 // The reverse of serialize(): decrypted bytes -> accounts. Any problem returns nothing for the
 // whole file (all or nothing). Every field is checked again, even though the data passed the tamper check.
-std::optional<std::map<std::string, AuthAccount>> Authenticator::parse(const security::SecretBytes& plain) {
+std::optional<std::map<std::string, AuthAccount>> Authenticator::parse(
+    const security::SecretBytes& plain, std::vector<std::string>& favorites) {
     Reader in{plain.data(), plain.size()};
     const unsigned char* magic = nullptr;
     std::size_t count = 0;
 
-    if (!in.bytes(kMagicSize, magic) || !std::equal(magic, magic + kMagicSize, kMagic) ||
+    if (!in.bytes(kMagicSize, magic)) return std::nullopt;
+    const bool hasFavorites = std::equal(magic, magic + kMagicSize, kFavoriteMagic);
+    if ((!hasFavorites && !std::equal(magic, magic + kMagicSize, kMagic)) ||
         !in.u32(count) || count > kMaxAccounts)
         return std::nullopt;
 
@@ -329,6 +346,24 @@ std::optional<std::map<std::string, AuthAccount>> Authenticator::parse(const sec
         accounts.emplace(key, std::move(account));
     }
 
+    if (hasFavorites) {
+        std::size_t size = 0;
+        if (!in.u32(size) || size > count) { discard(); return std::nullopt; }
+        for (std::size_t i = 0; i < size; ++i) {
+            const unsigned char* bytes = nullptr;
+            std::size_t length = 0;
+            if (!in.u32(length) || length > kMaxName || !in.bytes(length, bytes)) {
+                discard();
+                return std::nullopt;
+            }
+            std::string name(reinterpret_cast<const char*>(bytes), length);
+            if (!accounts.count(name) || std::find(favorites.begin(), favorites.end(), name) != favorites.end()) {
+                discard();
+                return std::nullopt;
+            }
+            favorites.push_back(std::move(name));
+        }
+    }
     // If there are bytes left over after the last account, this is not a file we wrote. Reject.
     if (in.pos != plain.size()) { discard(); return std::nullopt; }
     return accounts;
@@ -355,9 +390,11 @@ AuthLoadResult Authenticator::load() {
         }
         const auto plain = keys_.decryptFile(kFileName, *file);  // checks the tag first
         if (!plain) return AuthLoadResult::Damaged;
-        auto parsed = parse(*plain);
+        std::vector<std::string> favorites;
+        auto parsed = parse(*plain, favorites);
         if (!parsed) return AuthLoadResult::Damaged;
         accounts = std::move(*parsed);
+        favorites_ = std::move(favorites);
         loaded_ = true;
         return AuthLoadResult::Ok;
     } catch (const std::exception&) {
@@ -371,6 +408,7 @@ AuthLoadResult Authenticator::load() {
 void Authenticator::lock() {
     for (auto& entry : accounts) wipeBytes(entry.second.secret);
     accounts.clear();
+    favorites_.clear();
     loaded_ = false;
 }
 
@@ -409,13 +447,46 @@ AuthAddResult Authenticator::addAccount(const AuthAccount& account) {
     return AuthAddResult::Added;
 }
 
-// Safe-to-show summaries only (name, email, phone), sorted by name ignoring capitals.
+void Authenticator::saveFavorites(std::vector<std::string> order) {
+    favorites_.swap(order);
+    try { save(); } catch (...) { favorites_.swap(order); throw; }
+}
+
+bool Authenticator::setStarred(const std::string& name, bool starred) {
+    if (!loaded_) throw std::runtime_error("Authenticator is not loaded");
+    if (!accounts.count(name)) return false;
+    auto order = favorites_;
+    auto it = std::find(order.begin(), order.end(), name);
+    if ((it != order.end()) == starred) return true;
+    if (starred) order.push_back(name);
+    else order.erase(it);
+    saveFavorites(std::move(order));
+    return true;
+}
+
+bool Authenticator::moveFavorite(std::size_t from, std::size_t to) {
+    if (!loaded_) throw std::runtime_error("Authenticator is not loaded");
+    if (from >= favorites_.size() || to >= favorites_.size()) return false;
+    if (from == to) return true;
+    auto order = favorites_;
+    order.erase(order.begin() + from);
+    order.insert(order.begin() + to, favorites_[from]);
+    saveFavorites(std::move(order));
+    return true;
+}
+
+// only account summaries leave the feature
 std::vector<AuthSummary> Authenticator::list() const {
     if (!loaded_) throw std::runtime_error("Authenticator is not loaded");
     std::vector<AuthSummary> out;
+    for (const auto& name : favorites_) {
+        const auto& account = accounts.at(name);
+        out.push_back({name, account.email, account.phone, true});
+    }
     for (const auto& entry : accounts)
-        out.push_back({entry.second.name, entry.second.email, entry.second.phone});
-    std::sort(out.begin(), out.end(), [](const AuthSummary& a, const AuthSummary& b) {
+        if (std::find(favorites_.begin(), favorites_.end(), entry.first) == favorites_.end())
+            out.push_back({entry.second.name, entry.second.email, entry.second.phone});
+    std::sort(out.begin() + favorites_.size(), out.end(), [](const AuthSummary& a, const AuthSummary& b) {
         return std::lexicographical_compare(a.name.begin(), a.name.end(), b.name.begin(), b.name.end(),
                                             [](char x, char y) { return lower(x) < lower(y); });
     });
@@ -427,9 +498,11 @@ bool Authenticator::removeAccount(const std::string& name) {
     if (!loaded_) throw std::runtime_error("Authenticator is not loaded");
     for (auto it = accounts.begin(); it != accounts.end(); ++it) {
         if (!sameName(it->first, name)) continue;
+        auto order = favorites_;
+        order.erase(std::remove(order.begin(), order.end(), it->first), order.end());
         auto removed = accounts.extract(it);  // take it out of the map without copying it
         try {
-            save();
+            saveFavorites(std::move(order));
         } catch (...) {
             accounts.insert(std::move(removed));  // the save failed, so the account stays: put it back
             throw;

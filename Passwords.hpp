@@ -71,6 +71,7 @@ public:
     AddResult add(std::string_view site, std::string_view username,
                   std::string_view password, std::string_view notes);
     // TODO: implement in Passwords.cpp. Erase the entry and save; put it back if the save fails.
+    bool moveFavorite(std::size_t from, std::size_t to);
     bool setStarred(std::string_view site, std::string_view username, bool starred);
     AddResult update(std::string_view oldSite, std::string_view oldUsername,
                      std::string_view site, std::string_view username,

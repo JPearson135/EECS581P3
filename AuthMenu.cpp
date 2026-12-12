@@ -77,7 +77,7 @@ void addAccountScreen(Authenticator& auth) {
     addAuthenticatorAccountForm(submitAccount(auth));
 }
 
-void showCodeScreen(Authenticator& auth, const std::string& name) {
+void showCodeScreen(Authenticator& auth, const std::string& name, bool starred) {
     if (!ready(auth)) return;
     guarded([&] {
         showTimedMessage([&](std::time_t now) -> std::string {
@@ -89,7 +89,7 @@ void showCodeScreen(Authenticator& auth, const std::string& name) {
             return "Code for \"" + name + "\":\n\n" + code->substr(0, 3) + " " + code->substr(3) +
                    "\n\nExpires in " + std::to_string(remaining) +
                    (remaining == 1 ? " second." : " seconds.");
-        });
+        }, starred, [&](bool star) { return auth.setStarred(name, star); });
     });
 }
 
@@ -105,7 +105,24 @@ void removeAccountScreen(Authenticator& auth, const std::string& name) {
 Menu authMenu(Authenticator& auth) {
     Menu menu("Authenticator");
     Authenticator* a = &auth;
-    menu.addPlus("Add account", [a] { addAccountScreen(*a); });
+    auto add = [a] { addAccountScreen(*a); };
+    menu.addPlus("Add account", add);
+    menu.setHomeAccounts([a] {
+        Menu::HomeCards home;
+        home.available = a->loaded();
+        if (!home.available) return home;
+        home.hasCards = a->size() != 0;
+        for (const auto& account : a->list()) {
+            if (!account.starred) continue;
+            const auto& contact = account.email.empty() ? account.phone : account.email;
+            home.favorites.push_back({account.name + "    " + contact, "",
+                [a, name = account.name] { showCodeScreen(*a, name, true); },
+                account.name + " " + account.email + " " + account.phone});
+        }
+        return home;
+    }, add, [a](std::size_t from, std::size_t to) {
+        guarded([&] { a->moveFavorite(from, to); });
+    });
     // Show account labels and contacts, but never the secret.
     menu.enableListSearch();
     menu.setList([a] {
@@ -121,7 +138,9 @@ Menu authMenu(Authenticator& auth) {
             std::string detail = account.email;
             if (!account.phone.empty()) detail += (detail.empty() ? "" : "   ·   ") + account.phone;
             list.rows.push_back({account.name, detail,
-                                 [a, name = account.name] { showCodeScreen(*a, name); }, false,
+                                 [a, name = account.name, star = account.starred] {
+                                     showCodeScreen(*a, name, star);
+                                 }, account.starred,
                                  account.name + " " + account.email + " " + account.phone, {},
                                  [a, name = account.name] { removeAccountScreen(*a, name); }});
         }

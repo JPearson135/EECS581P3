@@ -36,7 +36,8 @@ void setIdleLock(int seconds, std::function<void()> onIdle);
 void clearIdleLock();
 // refresh once per second while open and close on an empty message
 using TimedMessage = std::function<std::string(std::time_t)>;
-void showTimedMessage(const TimedMessage& refresh);
+void showTimedMessage(const TimedMessage& refresh, bool starred,
+                      const std::function<bool(bool)>& saveStar);
 void showMessage(const std::string& text, const std::string& iconPath = "");
 // let the caller supply separate actions for starring, editing, and revealing
 void showCardDetails(const std::string& text, const std::string& iconPath,
@@ -58,6 +59,7 @@ bool askHidden(const std::string& prompt, std::string& out, bool allowReveal = t
 class Menu {
 public:
     using Action = std::function<void()>;
+    using MoveFavorite = std::function<void(std::size_t, std::size_t)>;
     explicit Menu(std::string title, std::string exitLabel = "Back");
 
     void add(const std::string& label, Action action, bool starred = false);
@@ -100,7 +102,8 @@ public:
     void enableListSearch() { searchableList_ = true; }
     void setList(std::function<List()> load);
     // password home rows contain safe account summaries and existing details actions
-    void setHomePasswords(std::function<HomeCards()> load, Action add);
+    void setHomePasswords(std::function<HomeCards()> load, Action add, MoveFavorite move);
+    void setHomeAccounts(std::function<HomeCards()> load, Action add, MoveFavorite move);
     void setWelcome(const std::string& text);
     void run() const;
 
@@ -132,7 +135,9 @@ private:
     Action addHomeCard_, viewHomeCards_;
     std::function<HomeCards()> loadHomePasswords_;
     Action addHomePassword_;
-    std::function<void(std::size_t, std::size_t)> moveHomeCard_;
+    std::function<HomeCards()> loadHomeAccounts_;
+    Action addHomeAccount_;
+    MoveFavorite moveHomeCard_, moveHomePassword_, moveHomeAccount_;
     std::function<List()> loadList_;
     bool searchableList_ = false;
     std::vector<Item> items_;
