@@ -11,9 +11,13 @@ namespace {
 // ---------- strength ----------
 bool isCommon(std::string_view pw) {
     static const char* kCommon[] = {"password", "123456", "12345678", "qwerty", "letmein", "admin", "welcome"};
-    std::string lowered(pw);
-    for (char& c : lowered) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    for (const char* common : kCommon) if (lowered == common) return true;
+    for (std::string_view common : kCommon) {
+        if (pw.size() != common.size()) continue;
+        if (std::equal(pw.begin(), pw.end(), common.begin(), [](char c, char expected) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            return c == expected;
+        })) return true;
+    }
     return false;
 }
 

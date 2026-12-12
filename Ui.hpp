@@ -43,6 +43,7 @@ void showPasswordDetails(const std::string& text, const std::function<void()>& e
                          const std::function<void()>& reveal);
 // map wallet network metadata to an asset path for display
 const char* cardNetworkIcon(wallet::CardNetwork network);
+void showSavedPassword(const std::string& description, std::string_view password);
 void showSecret(const std::string& description, const std::string& secret,
                 const std::string& iconPath = "");
 void notImplemented(const std::string& feature);

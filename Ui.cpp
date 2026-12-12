@@ -5,6 +5,7 @@
 #include "Wallet.hpp"
 #include "Totp.hpp"
 #include "Passwords.hpp"
+#include "PasswordCheck.hpp"
 #include <ctime>
 #include <openssl/crypto.h>
 #include <FL/Fl.H>
@@ -126,8 +127,45 @@ std::unique_ptr<Fl_Image> makeIcon(Fl_Image& source, int backing) {
 #endif
 }
 
+// average the full source area of each display pixel so thin edges stay smooth
+// weight colors by opacity to avoid dark fringes from transparent pixels
+std::unique_ptr<Fl_Image> downsampleBin(const unsigned char* src, int stride, int w, int h,
+                                        int width, int height) {
+    const int density = FL_API_VERSION >= 10400 ? 2 : 1;
+    const double scale = std::min(double(width) / w, double(height) / h);
+    const int dw = std::max(1, int(w * scale + 0.5)) * density;
+    const int dh = std::max(1, int(h * scale + 0.5)) * density;
+    auto pixels = std::make_unique<unsigned char[]>(dw * dh * 4);
+    for (int y = 0; y < dh; ++y) {
+        const int top = y * h / dh, bottom = (y + 1) * h / dh;
+        for (int x = 0; x < dw; ++x) {
+            const int left = x * w / dw, right = (x + 1) * w / dw;
+            unsigned rgbSum[3] = {}, alpha = 0;
+            for (int sy = top; sy < bottom; ++sy) {
+                const auto* pixel = src + sy * stride + left * 4;
+                for (int sx = left; sx < right; ++sx, pixel += 4) {
+                    alpha += pixel[3];
+                    for (int c = 0; c < 3; ++c) rgbSum[c] += pixel[c] * pixel[3];
+                }
+            }
+            auto* out = pixels.get() + (y * dw + x) * 4;
+            const int count = (bottom - top) * (right - left);
+            if (count) out[3] = (alpha + count / 2) / count;
+            if (alpha)
+                for (int c = 0; c < 3; ++c) out[c] = (rgbSum[c] + alpha / 2) / alpha;
+        }
+    }
+    auto image = std::make_unique<Fl_RGB_Image>(pixels.get(), dw, dh, 4);
+    image->alloc_array = 1;
+    pixels.release();
+#if FL_API_VERSION >= 10400
+    image->scale(dw / density, dh / density);
+#endif
+    return image;
+}
+
 // keep the logo proportions and retain the original pixels on high density displays
-std::unique_ptr<Fl_Image> loadCardLogo(const std::string& asset, int width, int height) {
+std::unique_ptr<Fl_Image> loadCardLogo(const std::string& asset, int width, int height, bool bin = false) {
     Fl_PNG_Image source(cardLogoPath(asset).c_str());
     if (source.fail() || source.w() <= 0 || source.h() <= 0) return nullptr;
     // fit the visible artwork, excluding transparent padding around each logo
@@ -154,6 +192,9 @@ std::unique_ptr<Fl_Image> loadCardLogo(const std::string& asset, int width, int 
     }
     const int artworkWidth = right - left;
     const int artworkHeight = bottom - top;
+    if (bin && depth == 4 && artworkWidth >= 2 * width && artworkHeight >= 2 * height)
+        return downsampleBin(pixels + top * stride + left * depth, stride,
+                             artworkWidth, artworkHeight, width, height);
     Fl_RGB_Image artwork(pixels + top * stride + left * depth,
                          artworkWidth, artworkHeight, depth, stride);
     Fl_Image::RGB_scaling(FL_RGB_SCALING_BILINEAR);
@@ -818,7 +859,7 @@ void centre(Fl_Window& window) {
     window.position(sx + (sw - window.w()) / 2, sy + (sh - window.h()) / 2);
 }
 
-enum class Kind { Message, Confirm, Text, Hidden };
+enum class Kind { Message, Confirm, Text, Hidden, SavedPassword };
 
 // One themed modal dialog used for every message and question.
 struct CardStarControl {
@@ -830,7 +871,7 @@ struct CardStarControl {
 };
 
 bool prompt(Kind kind, const std::string& message, std::string* value,
-            const std::string& initial = "", bool allowReveal = false, bool readOnly = false,
+            std::string_view initial = "", bool allowReveal = false, bool readOnly = false,
             bool cardNumber = false, bool expiry = false, const std::string& iconPath = "",
             CardStarControl* star = nullptr, const std::function<void()>* editAction = nullptr,
             const std::function<void()>* revealAction = nullptr) {
@@ -850,7 +891,8 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
     const int messageWidth = hasIcon ? inner - 112 : inner;
     const int messageH = textHeight(message, messageWidth, 15);
     const int messageAreaH = std::max(messageH, hasIcon ? 56 : messageH);
-    const bool input = kind == Kind::Text || kind == Kind::Hidden;
+    const bool hidden = kind == Kind::Hidden || kind == Kind::SavedPassword;
+    const bool input = kind == Kind::Text || hidden;
     const int inputH = input ? 34 : 0;
     const int height = 32 + 16 + 28 + messageAreaH + (input ? 24 + inputH : 0) + 40 + 30 + 36;
 
@@ -887,11 +929,11 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
         y += 24;
         if (expiry) field = new ExpiryField(pad, y, inner, inputH);
         else if (cardNumber) field = new CardNumberField(pad, y, inner, inputH);
-        else if (kind == Kind::Hidden) field = new Field<Fl_Secret_Input>(pad, y, inner, inputH);
+        else if (hidden) field = new Field<Fl_Secret_Input>(pad, y, inner, inputH);
         else                      field = new Field<Fl_Input>(pad, y, inner, inputH);
-        field->value(initial.c_str());
+        if (!initial.empty()) field->value(initial.data(), static_cast<int>(initial.size()));
         field->readonly(readOnly);
-        if (kind == Kind::Hidden && allowReveal) {
+        if (hidden && allowReveal) {
             field->size(inner - 52, inputH);
             auto* toggle = new EyeButton(width - pad - 44, y - 5, 44, 44);
             toggle->box(FL_FLAT_BOX);
@@ -982,6 +1024,22 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
         reveal->callback(trampoline, bindings.add([win, revealAction] {
             win->hide();
             (*revealAction)();
+        }));
+    }
+    if (kind == Kind::SavedPassword) {
+        auto* check = new LinkButton(pad, y, 116, 30, "Check strength", false);
+        auto* result = new Fl_Box(pad, y, inner - primaryW - 16, 22);
+        result->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+        result->labelfont(FL_HELVETICA_BOLD);
+        result->labelsize(15);
+        result->labelcolor(accentColor());
+        result->hide();
+        check->callback(trampoline, bindings.add([check, result, primary, initial] {
+            const auto strength = passwords::checkStrength(initial);
+            result->copy_label((std::string("Password strength: ") + passwords::strengthLabel(strength)).c_str());
+            check->hide();
+            result->show();
+            primary->take_focus();
         }));
     }
     if (twoButtons) {
@@ -1695,6 +1753,10 @@ const char* cardNetworkIcon(wallet::CardNetwork network) {
     return icon ? icon : "";
 }
 
+void showSavedPassword(const std::string& description, std::string_view password) {
+    prompt(Kind::SavedPassword, description, nullptr, password, true, true);
+}
+
 // show saved sensitive values read-only with the same eye toggle
 void showSecret(const std::string& description, const std::string& secret,
                 const std::string& iconPath) {
@@ -2217,8 +2279,6 @@ void Menu::run() const {
                         public:
                             using InfoRow::InfoRow;
                             std::unique_ptr<Fl_Image> favoriteIcon;
-                            std::unique_ptr<Fl_Image> binDark;
-                            std::unique_ptr<Fl_Image> binLight;
                             std::function<void()> open;
                             std::function<void()> erase;
                             bool hovering = false;
@@ -2232,8 +2292,10 @@ void Menu::run() const {
                             }
                             void draw() override {
                                 InfoRow::draw();
-                                if (!hovering || !binDark) return;
-                                Fl_Image* bin = binHovering ? binLight.get() : binDark.get();
+                                if (!hovering || !erase) return;
+                                static auto gray = loadCardLogo("Assets/bin_dark.png", 20, 20, true);
+                                static auto red = loadCardLogo("Assets/bin.png", 20, 20, true);
+                                const auto& bin = binHovering ? red : gray;
                                 if (bin) bin->draw(x() + w() - 32, y() + (h() - bin->h()) / 2);
                             }
                             int handle(int event) override {
@@ -2264,11 +2326,7 @@ void Menu::run() const {
                         auto* row = new EntryRow(listX, at, contentW, 60,
                             list.rows[k].title,
                             list.rows[k].detail, k == 0);
-                        if (list.rows[k].erase) {
-                            row->rightInset = 50;
-                            row->binDark = loadCardLogo("Assets/bin_dark.png", 20, 20);
-                            row->binLight = loadCardLogo("Assets/bin.png", 20, 20);
-                        }
+                        if (list.rows[k].erase) row->rightInset = 50;
                         // use card logos when provided; otherwise retain the password favorite star
                         if (!list.rows[k].iconPath.empty() || list.rows[k].starred) {
                             const bool hasLogo = !list.rows[k].iconPath.empty();

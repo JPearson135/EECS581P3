@@ -80,9 +80,7 @@ void viewEntry(passwords::PasswordManager& manager, const passwords::EntrySummar
             [&] { editEntry(manager, entry); },
             [&] {
                 if (const auto secret = manager.revealPassword(entry.site, entry.username)) {
-                    SensitiveText text;
-                    text.value.assign(secret->view());
-                    showSecret(entry.site + " — Password", text.value);
+                    showSavedPassword(entry.site + " — Password", secret->view());
                 }
             }, "Show password");
     });
@@ -139,8 +137,6 @@ Menu passwordMenu(passwords::PasswordManager& manager) {
     });
     // saved rows open entries directly and the section search filters them in place
     menu.add("Generate a password", generatePassword);
-    menu.add("Check password strength (coming soon)",
-             [] { notImplemented("Checking password strength"); });
     menu.enableListSearch();
     menu.setList([p] {
         Menu::List list;
