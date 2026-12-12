@@ -1,3 +1,5 @@
+// Password Manager feature: checks password strength and whether it has been breached (Layer 2). Modeled on WalletCheck.cpp.
+
 #include "PasswordCheck.hpp"
 #include "Crypto.hpp"      // for security::SecretBytes (adjust to your include path)
 #include <algorithm>

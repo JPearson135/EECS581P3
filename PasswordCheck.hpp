@@ -1,3 +1,5 @@
+// Password Manager feature: checks password strength and whether it has been breached (Layer 2). Modeled on WalletCheck.cpp.
+
 #pragma once
 #include <string>
 #include <string_view>
