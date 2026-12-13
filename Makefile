@@ -27,7 +27,7 @@ endif
 TARGET       = $(APP_NAME)$(EXE)
 DEBUG_TARGET = $(APP_NAME)_debug$(EXE)
 
-NO_FLTK_GOALS = clean clean-build test-security test-wallet test-passwords test-backup
+NO_FLTK_GOALS = clean clean-build test-security test-wallet test-passwords test-authenticator test-backup
 ifneq ($(filter-out $(NO_FLTK_GOALS),$(if $(MAKECMDGOALS),$(MAKECMDGOALS),all)),)
   ifeq ($(shell command -v $(FLTK_CONFIG) 2>/dev/null),)
     $(error FLTK was not found. Install it first: see "Build and run" in README.md)
@@ -57,7 +57,7 @@ DEPS      = $(OBJS:.o=.d)
 LIB_OBJS  = $(filter-out $(BUILD_DIR)/Main.o,$(OBJS))
 PREFIX   ?= $(HOME)/.local
 
-.PHONY: all build run app debug test test-security test-wallet test-passwords test-backup test-all check-deps clean clean-build wipe install
+.PHONY: all build run app debug test test-security test-wallet test-passwords test-authenticator test-backup test-all check-deps clean clean-build wipe install
 
 all: build
 
@@ -128,7 +128,9 @@ endif
 SECURITY_OBJS = $(BUILD_DIR)/Crypto.o $(BUILD_DIR)/Keys.o $(BUILD_DIR)/Storage.o
 WALLET_OBJS   = $(SECURITY_OBJS) $(BUILD_DIR)/Wallet.o
 PASSWORD_OBJS = $(SECURITY_OBJS) $(BUILD_DIR)/Passwords.o
-BACKUP_OBJS   = $(SECURITY_OBJS) $(BUILD_DIR)/Backup.o
+AUTHENTICATOR_OBJS = $(SECURITY_OBJS) $(BUILD_DIR)/Totp.o
+BACKUP_OBJS   = $(SECURITY_OBJS) $(BUILD_DIR)/Backup.o $(BUILD_DIR)/Wallet.o \
+                $(BUILD_DIR)/Passwords.o $(BUILD_DIR)/Totp.o
 
 test-security: $(BUILD_DIR)/test_security$(EXE)
 	./$(BUILD_DIR)/test_security$(EXE)
@@ -148,13 +150,19 @@ test-passwords: $(BUILD_DIR)/test_passwords$(EXE)
 $(BUILD_DIR)/test_passwords$(EXE): Tests/test_passwords.cpp $(PASSWORD_OBJS) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $@ Tests/test_passwords.cpp $(PASSWORD_OBJS) $(LDFLAGS) $(LDLIBS)
 
+test-authenticator: $(BUILD_DIR)/test_authenticator$(EXE)
+	./$(BUILD_DIR)/test_authenticator$(EXE)
+
+$(BUILD_DIR)/test_authenticator$(EXE): Tests/test_authenticator.cpp $(AUTHENTICATOR_OBJS) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $@ Tests/test_authenticator.cpp $(AUTHENTICATOR_OBJS) $(LDFLAGS) $(LDLIBS)
+
 test-backup: $(BUILD_DIR)/test_backup$(EXE)
 	./$(BUILD_DIR)/test_backup$(EXE)
 
 $(BUILD_DIR)/test_backup$(EXE): Tests/test_backup.cpp $(BACKUP_OBJS) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $@ Tests/test_backup.cpp $(BACKUP_OBJS) $(LDFLAGS) $(LDLIBS)
 
-test-all: test-security test-wallet test-passwords test-backup test
+test-all: test-security test-wallet test-passwords test-authenticator test-backup test
 
 # Prints what this computer has and fails with a clear message if something is missing or too old.
 check-deps:
@@ -171,9 +179,10 @@ check-deps:
 	@echo "All required dependencies found."
 
 install: build
-	mkdir -p $(PREFIX)/bin
+	mkdir -p $(PREFIX)/bin $(PREFIX)/share/digiwallet/Assets
 	cp $(TARGET) $(PREFIX)/bin/$(TARGET)
-	@echo "Installed to $(PREFIX)/bin/$(TARGET)"
+	cp Assets/*.png $(PREFIX)/share/digiwallet/Assets/
+	@echo "Installed to $(PREFIX)/bin/$(TARGET) with assets in $(PREFIX)/share/digiwallet/Assets"
 
 # The program keeps everything it saves (vault.meta, the encrypted .enc files, .lock) in this
 # folder, NOT in the project folder. This is the folder Storage.cpp uses (see defaultDirectory()).

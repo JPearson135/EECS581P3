@@ -1,8 +1,9 @@
 // Keys.cpp - Implementation for Keys.hpp: Key Manager.
 
-// The ONLY place where the KDF and AEAD are used together. Never saves a password or key, only holds one thing in memory when unlocked, the master key.
+// The ONLY place where the KDF and AEAD are used together. Never saves a password or plaintext vault key.
 
-// password --scrypt (slow, value salt) --> master key (once per unlock)
+// password --scrypt (slow, value salt) --> wrapping key
+// wrapping key --AEAD--> vault master key (once per unlock)
 // master key --HKDF (fast, + file salt) --> file key (new on every save)
 // file key --AES-256-GCM (+ fresh nonce) --> encrypted file
 
@@ -21,8 +22,10 @@ namespace security {
 namespace {
 
 
-// Fixed text values. "Labels" (the kKeyCheckLabel / kFileLabel) go into HKDF as the "info" input, so each purpose gets its own unrelated key. "v1" lets us change the format later.
-constexpr const char* kMetaMagic = "DigiWallet-vault-v1";
+// v1 metadata stored a password-derived master key check. v2 wraps a random vault key
+// with the password-derived key so password changes only need one atomic metadata write.
+constexpr const char* kMetaMagicV1 = "DigiWallet-vault-v1";
+constexpr const char* kMetaMagicV2 = "DigiWallet-vault-v2";
 constexpr const char* kKdfName = "scrypt";
 constexpr const char* kKeyCheckLabel = "DigiWallet/keycheck/v1";
 constexpr const char* kKeyCheckText = "DigiWallet-keycheck-v1";
@@ -71,12 +74,9 @@ bool fromHex(const std::string& text, Bytes& out) {
 // Text to a byte list (the AAD and the stored text need bytes)
 Bytes toBytes(const std::string& s) { return Bytes(s.begin(), s.end()); }
 
-// The first four lines of vault.meta. They are also fed to the encryption as "extra
-// authenticated data", so the key check only passes if these lines are unchanged.
-// The first four lines of vault.meta: format name, KDF name, scrypt settings, vault salt.
-// They are ALSO fed into the encryption as AAD, so the key check only passes if these lines are unchanged. Stops attacker from quietly lowering the scrypt settings.
-std::string metaHeader(const crypto::ScryptParams& p, const Bytes& salt) {
-    return std::string(kMetaMagic) + "\n" + kKdfName + "\n" + std::to_string(p.log2N) + " " +
+// The first four lines are authenticated as AAD, so edits to the KDF settings are rejected.
+std::string metaHeader(const char* magic, const crypto::ScryptParams& p, const Bytes& salt) {
+    return std::string(magic) + "\n" + kKdfName + "\n" + std::to_string(p.log2N) + " " +
            std::to_string(p.r) + " " + std::to_string(p.p) + "\n" + toHex(salt) + "\n";
 }
 
@@ -114,31 +114,22 @@ bool KeyManager::vaultExists() const { return store_.exists(kMetaFileName); }
 
 
 
-// FIRST RUN. What happens, in order:
-// 1. make a random vault salt
-// 2. scrypt(password, salt) -> master key
-// 3. cut the key-check from the master key
-// 4. lock the sentence "DigiWallet-keycheck-v1" with it (AAD = the 4 header lines)
-// 5. save the vault.meta = header lines + the locked sentence (no password, no key)
+// First-run vault key is random and remains independent of the password. The password-derived
+// wrapping key protects it in vault.meta, allowing a password change with one atomic file write.
 void KeyManager::createVault(std::string_view password) {
     // Refuse empty passwords, and refuse to overwrite an existing vault
     if (password.empty()) throw std::runtime_error("Empty password");
     if (store_.exists(kMetaFileName)) throw std::runtime_error("Vault already exists");
 
-    // Step 1 & 2: salt, then slow key derivation
+    // Derive a wrapping key and generate a separate random key for vault data.
     const Bytes salt = crypto::randomBytes(crypto::kSaltSize);
-    SecretBytes master = crypto::scrypt(password, salt, params_);
-
-    // Step 3: key for the password check
-    const SecretBytes checkKey = keyCheckKey(master, salt);
-
-    // Step 4: lock the known sentence, later being able to unlock it proves the password was correct
-    const std::string header = metaHeader(params_, salt);
-    const Bytes sealed =
-        crypto::seal(checkKey, SecretBytes::fromString(kKeyCheckText), toBytes(header));
+    const SecretBytes wrappingKey = crypto::scrypt(password, salt, params_);
+    SecretBytes master = crypto::randomSecretBytes(crypto::kKeySize);
+    const std::string header = metaHeader(kMetaMagicV2, params_, salt);
+    const Bytes sealed = crypto::seal(wrappingKey, master, toBytes(header));
     const std::string text = header + toHex(sealed) + "\n";
 
-    // Step 5: writeNew never replaces an existing file, returns false if vault.meta appeared in the meantime
+    // writeNew never replaces an existing file.
     if (!store_.writeNew(kMetaFileName, toBytes(text)))
         throw std::runtime_error("Vault already exists");
 
@@ -147,10 +138,7 @@ void KeyManager::createVault(std::string_view password) {
 }
 
 
-// LOGIN. Returns true if the password is right, every kind of failure (wrong password, missing file, edited file, damaged file) returns "false", so nothing is revealed to an attacker.
-// How the check works: rebuild the key from what was typed, try to open the stored sentence.
-// Right password -> same key -> sentence opens.
-// Wrong password -> different key -> seal check fails.
+// Login accepts both legacy v1 key checks and v2 wrapped vault keys.
 bool KeyManager::unlock(std::string_view password) {
     lock();
     try {
@@ -173,7 +161,7 @@ bool KeyManager::unlockWithMetadata(std::string_view password, const storage::By
             !std::getline(in, saltHex) || !std::getline(in, checkHex) ||
             std::getline(in, extra))
             return false;
-        if (magic != kMetaMagic || kdf != kKdfName) return false;
+        if ((magic != kMetaMagicV1 && magic != kMetaMagicV2) || kdf != kKdfName) return false;
 
         // Read the scrypt settings from the file (not from our defaults), so old vaults keep working if defaults change later. Then range-check them.
         crypto::ScryptParams p{};
@@ -190,27 +178,52 @@ bool KeyManager::unlockWithMetadata(std::string_view password, const storage::By
             !fromHex(checkHex, sealed))
             return false;
 
-        // The slow step, using what the user typed plus the saved salt
-        SecretBytes master = crypto::scrypt(password, salt, p);
-        const SecretBytes checkKey = keyCheckKey(master, salt);
+        // The slow step, using what the user typed plus the saved salt.
+        SecretBytes passwordKey = crypto::scrypt(password, salt, p);
         // Authenticate the lines exactly as they are stored, not a rebuilt copy, so even a
         // harmless-looking edit (an extra space) is caught.
-        // Rebuild the AAD from the lines exactly as stored (not re-formatted), so even an added space breaks the check.
         const std::string rawHeader = magic + "\n" + kdf + "\n" + costs + "\n" + saltHex + "\n";
 
-        // Try to unlock the key-check sentence. open() returns "nothing" if the seal doesn't match
-        const auto check = crypto::open(checkKey, sealed, toBytes(rawHeader));
-
-        // Must open and read back as the exact sentence. Only then do we accept and keep the master key
-        if (!check || check->view() != kKeyCheckText) return false;
-
-        master_ = std::move(master);
+        auto decrypted = magic == kMetaMagicV1
+            ? crypto::open(keyCheckKey(passwordKey, salt), sealed, toBytes(rawHeader))
+            : crypto::open(passwordKey, sealed, toBytes(rawHeader));
+        if (!decrypted) return false;
+        if (magic == kMetaMagicV1) {
+            if (decrypted->view() != kKeyCheckText) return false;
+            master_ = std::move(passwordKey);
+        } else {
+            if (decrypted->size() != crypto::kKeySize) return false;
+            master_ = std::move(*decrypted);
+        }
+        params_ = p;
         return true;
 
     } catch (const std::exception&) {
         lock();
         return false;
     }
+}
+
+bool KeyManager::changeMasterPassword(std::string_view currentPassword,
+                                      std::string_view newPassword) {
+    if (!unlocked()) throw std::runtime_error("Vault is locked");
+    if (newPassword.empty()) throw std::runtime_error("Empty password");
+
+    const auto metadata = store_.read(kMetaFileName);
+    if (!metadata) throw std::runtime_error("Vault metadata is missing");
+    KeyManager verified(store_, params_);
+    if (!verified.unlockWithMetadata(currentPassword, *metadata)) return false;
+    if (!crypto::constantTimeEqual(master_, verified.master_))
+        throw std::runtime_error("Vault key does not match the unlocked session");
+
+    const Bytes salt = crypto::randomBytes(crypto::kSaltSize);
+    const SecretBytes wrappingKey = crypto::scrypt(newPassword, salt, verified.params_);
+    const std::string header = metaHeader(kMetaMagicV2, verified.params_, salt);
+    const Bytes sealed = crypto::seal(wrappingKey, verified.master_, toBytes(header));
+    const std::string text = header + toHex(sealed) + "\n";
+    store_.write(kMetaFileName, toBytes(text));
+    params_ = verified.params_;
+    return true;
 }
 
 // Wipes the master key from memory, after this nothing can be encrypted or decrypted until the next unlock

@@ -1,6 +1,7 @@
 // Crypto.hpp - Crypto Service. Authenticated encryption and decryption of data (fresh random nonce per save, fails on tampering) and secure random bytes.
 
-// ONLY place in the program that calls OpenSSL for key derivation, encryption, random numbers and memory wiping. Nothing outside Keys.cpp should include this file.
+// The only place in the program that calls OpenSSL. Key-management and feature code use
+// the narrow helpers below rather than calling OpenSSL directly.
 
 #pragma once
 #include <cstddef>
@@ -11,6 +12,8 @@
 #include <vector>
 
 namespace security {
+
+void secureWipe(void* data, std::size_t size) noexcept;
 
 // Plain bytes. Only for data that is NOT secret (salts, ciphertext, file headers).
 using Bytes = std::vector<unsigned char>;
@@ -68,9 +71,16 @@ struct ScryptParams {
 
 // Cryptographically secure random bytes. Throws if the system cannot provide them.
 Bytes randomBytes(std::size_t count);
+SecretBytes randomSecretBytes(std::size_t count);
 
 // SHA-256 digest for integrity manifests and other non-secret data.
 Bytes sha256(const Bytes& data);
+
+// SHA-1 helpers for TOTP and password-breach range checks. Results are secret buffers
+// and wipe themselves when destroyed.
+SecretBytes sha1(std::string_view data);
+SecretBytes hmacSha1(const SecretBytes& key, const Bytes& data);
+bool constantTimeEqual(const SecretBytes& first, const SecretBytes& second) noexcept;
 
 // Slow, memory-hard password -> 32-byte key. Throws on failure.
 SecretBytes scrypt(std::string_view password, const Bytes& salt, const ScryptParams& params);

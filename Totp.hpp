@@ -9,10 +9,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "Crypto.hpp"
 
 namespace security {
 class KeyManager;
-class SecretBytes;
 }
 
 namespace storage {
@@ -24,7 +24,7 @@ public:
     std::string name;                  // nickname shown to the user, for example "GitHub"
     std::string email;                 // may be empty if a phone number is given
     std::string phone;                 // may be empty if an email is given
-    std::vector<std::uint8_t> secret;  // shared secret key as raw bytes (already Base32-decoded)
+    security::SecretBytes secret;  // shared secret key as raw bytes (already Base32-decoded)
 };
 
 enum class AuthAddResult {
@@ -44,6 +44,23 @@ struct AuthSummary {
     std::string email;  // may be empty
     std::string phone;  // may be empty
     bool starred = false;
+};
+
+struct AuthOtpAuthImport {
+    AuthOtpAuthImport();
+    ~AuthOtpAuthImport();
+    AuthOtpAuthImport(const AuthOtpAuthImport&) = delete;
+    AuthOtpAuthImport& operator=(const AuthOtpAuthImport&) = delete;
+    AuthOtpAuthImport(AuthOtpAuthImport&&) noexcept;
+    AuthOtpAuthImport& operator=(AuthOtpAuthImport&&) noexcept;
+
+    std::string name;
+    std::size_t secretSize() const;
+    security::SecretBytes takeSecret();
+
+private:
+    friend class Authenticator;
+    security::SecretBytes secret_;
 };
 
 enum class AuthLoadResult {
@@ -99,10 +116,13 @@ public:
     // ignored. Returns "+" (if given) followed by the digits only, or nothing if not valid.
     static std::optional<std::string> normalizePhone(std::string_view phone);
     static std::string setupKeyProblem(std::string_view text);
-    static bool validSecret(const std::vector<std::uint8_t>& secret);
+    static bool validSecret(const security::SecretBytes& secret);
     // Base32 text (A-Z, 2-7, any capitalisation; spaces, dashes and trailing '=' are ignored)
     // -> raw secret bytes. Returns nothing for any other character or an impossible length.
-    static std::optional<std::vector<std::uint8_t>> decodeBase32(std::string_view text);
+    static std::optional<security::SecretBytes> decodeBase32(std::string_view text);
+    // Parses otpauth://totp URLs using SHA1, six digits and a 30-second period.
+    // The returned secret is decoded; unsupported or malformed URLs return nothing.
+    static std::optional<AuthOtpAuthImport> parseOtpAuthUrl(std::string_view url);
 
 private:
     // Every check except "duplicate" and "full". Returns Added when all fields are fine, and

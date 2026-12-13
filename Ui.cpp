@@ -8,12 +8,14 @@
 #include "PasswordCheck.hpp"
 #include <ctime>
 #include <chrono>
-#include <openssl/crypto.h>
+#include <charconv>
 #include <FL/Fl.H>
 #include <FL/Fl_Box.H>
 #include <FL/Fl_Button.H>
+#include <FL/Fl_Check_Button.H>
 #include <FL/Fl_Double_Window.H>
 #include <FL/Fl_Input.H>
+#include <FL/Fl_Int_Input.H>
 #include <FL/Fl_PNG_Image.H>
 #include "EyeIcons.hpp"
 #include <FL/Fl_Scroll.H>
@@ -21,11 +23,17 @@
 #include <FL/fl_draw.H>
 #include <FL/fl_utf8.h>
 #include <algorithm>
+#include <filesystem>
 #include <memory>
 #include <string_view>
 #include <utility>
+#include <vector>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <windows.h>
 #endif
 
 namespace ui {
@@ -56,19 +64,47 @@ const char* cardNetworkAsset(CardNetwork network) {
     return nullptr;
 }
 
-// resolve bundled logos independently of the finder working directory
-std::string cardLogoPath(const std::string& path) {
+std::filesystem::path executablePath() {
 #ifdef __APPLE__
     uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
     std::string executable(size, '\0');
     if (_NSGetExecutablePath(executable.data(), &size) == 0) {
         executable.resize(executable.find('\0'));
-        const auto macos = executable.rfind("/Contents/MacOS/");
-        if (macos != std::string::npos)
-            return executable.substr(0, macos) + "/Contents/Resources/" + path;
+        return std::filesystem::path(executable);
     }
+#elif defined(__linux__)
+    char executable[4096];
+    const ssize_t size = ::readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+    if (size > 0) return std::filesystem::path(std::string(executable, size));
+#elif defined(_WIN32)
+    wchar_t executable[MAX_PATH];
+    const DWORD size = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+    if (size > 0 && size < MAX_PATH)
+        return std::filesystem::path(std::wstring(executable, size));
 #endif
+    return {};
+}
+
+// Resolve bundled and installed assets independently of the working directory.
+std::string cardLogoPath(const std::string& path) {
+    const std::filesystem::path asset(path);
+    if (asset.is_absolute()) return path;
+    std::vector<std::filesystem::path> candidates;
+    const auto executable = executablePath();
+    if (!executable.empty()) {
+        const auto directory = executable.parent_path();
+        candidates.push_back(directory / asset);
+#ifdef __APPLE__
+        if (directory.filename() == "MacOS" && directory.parent_path().filename() == "Contents")
+            candidates.push_back(directory.parent_path() / "Resources" / asset);
+#endif
+        candidates.push_back(directory.parent_path() / "share" / "digiwallet" / asset);
+    }
+    for (const auto& candidate : candidates) {
+        std::error_code error;
+        if (std::filesystem::is_regular_file(candidate, error)) return candidate.string();
+    }
     return path;
 }
 
@@ -1038,19 +1074,40 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
         }));
     }
     if (kind == Kind::SavedPassword) {
-        auto* check = new LinkButton(pad, y, 116, 30, "Check strength", false);
-        auto* result = new Fl_Box(pad, y, inner - primaryW - 16, 22);
+        auto* strengthCheck = new LinkButton(pad, y, 116, 30, "Check strength", false);
+        auto* breachCheck = new LinkButton(pad + 120, y, 126, 30, "Check breaches", false);
+        auto* result = new Fl_Box(pad + 252, y, width - pad - primaryW - 16 - (pad + 252), 22);
         result->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
         result->labelfont(FL_HELVETICA_BOLD);
         result->labelsize(15);
         result->labelcolor(accentColor());
         result->hide();
-        check->callback(trampoline, bindings.add([check, result, primary, initial] {
-            const auto strength = passwords::checkStrength(initial);
-            result->copy_label((std::string("Password strength: ") + passwords::strengthLabel(strength)).c_str());
-            check->hide();
+        auto showResult = [strengthCheck, breachCheck, result, primary, pad, y, inner, primaryW] {
+            strengthCheck->hide();
+            breachCheck->hide();
+            result->resize(pad, y, inner - primaryW - 16, 22);
             result->show();
             primary->take_focus();
+        };
+        strengthCheck->callback(trampoline, bindings.add([showResult, result, initial] {
+            const auto strength = passwords::checkStrength(initial);
+            result->copy_label((std::string("Password strength: ") + passwords::strengthLabel(strength)).c_str());
+            showResult();
+        }));
+        breachCheck->callback(trampoline, bindings.add([showResult, result, initial] {
+            Fl_Double_Window checking(360, 100, "Password breach check");
+            checking.color(bgColor());
+            auto* status = new Fl_Box(20, 25, 320, 50, "Checking password against known breaches...");
+            status->labelcolor(textColor());
+            status->labelsize(15);
+            status->align(FL_ALIGN_CENTER | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
+            centre(checking);
+            checking.show();
+            Fl::flush();
+            const auto breach = passwords::checkBreached(initial);
+            checking.hide();
+            result->copy_label(passwords::breachIndicator(breach).c_str());
+            showResult();
         }));
     }
     if (twoButtons) {
@@ -1301,7 +1358,7 @@ static void cardForm(const CardSubmit& submit, const char* title,
         for (int i = 0; i < 4; ++i) { errors[i]->copy_label(""); warnings[i]->hide(); }
         try { problem = submit(fields[0]->value(), fields[1]->value(), number, fields[3]->value()); }
         catch (const std::exception&) { problem = {0, "Could not save the card. Please try again."}; }
-        std::fill(number.begin(), number.end(), '\0');
+        security::secureWipe(number.data(), number.size());
         if (problem.message.empty()) { fields[2]->value(""); dialog.hide(); }
         else { errors[problem.field]->copy_label(problem.message.c_str()); warnings[problem.field]->show(); updateCardNetwork(); }
     };
@@ -1342,8 +1399,9 @@ void addAuthenticatorAccountForm(const AuthSubmit& submit) {
     dialog.color(bgColor());
     dialog.set_modal();
     new Text(40, 28, 460, 36, "Add authenticator account", 26, textColor());
-    new Text(40, 66, 460, 20, "Enter an email address, a phone number, or both.", 14, mutedColor());
-    const char* labels[] = {"Account Name", "Email", "Phone Number (US/Canada)", "Base32 Secret"};
+    new Text(40, 66, 460, 20, "Enter an email or phone; use a Base32 key or TOTP setup URL.", 14, mutedColor());
+    const char* labels[] = {"Account Name (optional for URL)", "Email", "Phone Number (US/Canada)",
+                            "Base32 Secret or otpauth:// URL"};
     Fl_Input* fields[4];
     Fl_Box* errors[4];
     Fl_Box* warnings[4];
@@ -1386,8 +1444,11 @@ void addAuthenticatorAccountForm(const AuthSubmit& submit) {
     auto checkField = [&](int index) {
         std::string message;
         const std::string_view value(fields[index]->value());
-        if (index == 0 && !Authenticator::validName(value))
-            message = "Enter an account name.";
+        if (index == 0 && !Authenticator::validName(value)) {
+            const std::string_view setupUrl(fields[3]->value());
+            const bool urlProvidesName = value.empty() && setupUrl.substr(0, 10) == "otpauth://";
+            if (!urlProvidesName) message = "Enter an account name.";
+        }
         if (index == 1 && !value.empty() && !Authenticator::validEmail(value))
             message = "Enter a valid email address.";
         if (index == 2 && !value.empty() && !Authenticator::validPhone(value))
@@ -1425,7 +1486,7 @@ void addAuthenticatorAccountForm(const AuthSubmit& submit) {
         for (int i = 0; i < 4; ++i) { errors[i]->copy_label(""); warnings[i]->hide(); }
         try { problem = submit(fields[0]->value(), fields[1]->value(), fields[2]->value(), secretText); }
         catch (const std::exception&) { problem = {0, "Could not save the account. Please try again."}; }
-        std::fill(secretText.begin(), secretText.end(), '\0');
+        security::secureWipe(secretText.data(), secretText.size());
         if (problem.message.empty()) { close(); return; }
         const int at = std::clamp(problem.field, 0, 3);
         checked[at] = true;
@@ -1499,6 +1560,9 @@ void addPasswordEntryForm(const PasswordSubmit& onSubmit, const std::string& ini
     auto* generate = new LinkButton(500 - generateWidth, 360, generateWidth, 30, "Generate password", false);
     generate->callback(trampoline, bindings.add([&] {
         passwords::GenerateOptions options;
+        if (!choosePasswordGeneratorOptions(options.length, options.upper, options.lower,
+                                             options.digits, options.symbols))
+            return;
         if (auto generated = passwords::generatePassword(options)) {
             password->value(generated->view().data(), static_cast<int>(generated->size()));
             password->redraw();
@@ -1535,7 +1599,7 @@ void addPasswordEntryForm(const PasswordSubmit& onSubmit, const std::string& ini
         } catch (const std::exception&) {
             problem = {0, "Could not save this entry. Please try again."};
         }
-        std::fill(passwordText.begin(), passwordText.end(), '\0');
+        security::secureWipe(passwordText.data(), passwordText.size());
         if (problem.message.empty()) {
             close();
             showMessage("Password entry saved.");
@@ -1557,6 +1621,84 @@ void addPasswordEntryForm(const PasswordSubmit& onSubmit, const std::string& ini
     site->take_focus();
     while (dialog.shown()) Fl::wait();
     clearFields();
+}
+
+bool choosePasswordGeneratorOptions(std::size_t& length, bool& uppercase, bool& lowercase,
+                                    bool& digits, bool& symbols) {
+    BindingList bindings;
+    DialogWindow dialog(460, 420);
+    dialog.copy_label("Password generator");
+    dialog.color(bgColor());
+    dialog.set_modal();
+    new Text(40, 28, 380, 32, "Password generator", 24, textColor());
+    new Text(40, 68, 380, 42, "Choose a length and the character types to include.", 14, mutedColor());
+    new Text(40, 122, 160, 26, "Length (4–128)", 15, mutedColor());
+    auto* lengthField = new Field<Fl_Int_Input>(250, 116, 150, 34);
+    const std::string initialLength = std::to_string(length);
+    lengthField->value(initialLength.c_str());
+
+    auto* upperCheck = new Fl_Check_Button(48, 166, 350, 28, "Uppercase letters (A–Z)");
+    auto* lowerCheck = new Fl_Check_Button(48, 202, 350, 28, "Lowercase letters (a–z)");
+    auto* digitsCheck = new Fl_Check_Button(48, 238, 350, 28, "Digits (0–9)");
+    auto* symbolsCheck = new Fl_Check_Button(48, 274, 350, 28, "Symbols (non-alphanumeric)");
+    Fl_Check_Button* checks[] = {upperCheck, lowerCheck, digitsCheck, symbolsCheck};
+    const bool selected[] = {uppercase, lowercase, digits, symbols};
+    for (std::size_t i = 0; i < 4; ++i) {
+        checks[i]->color(bgColor());
+        checks[i]->selection_color(accentColor());
+        checks[i]->labelcolor(textColor());
+        checks[i]->labelsize(15);
+        checks[i]->value(selected[i]);
+    }
+
+    auto* error = new Fl_Box(40, 312, 380, 38);
+    error->labelsize(13);
+    error->labelcolor(accentColor());
+    error->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
+    error->hide();
+
+    bool accepted = false;
+    auto cancel = [&] { dialog.hide(); };
+    auto submit = [&] {
+        const std::string lengthText = lengthField->value();
+        const char* begin = lengthText.data();
+        const char* end = begin + lengthText.size();
+        std::size_t parsedLength = 0;
+        const auto parsed = std::from_chars(begin, end, parsedLength);
+        const std::size_t count = static_cast<std::size_t>(upperCheck->value()) +
+                                  static_cast<std::size_t>(lowerCheck->value()) +
+                                  static_cast<std::size_t>(digitsCheck->value()) +
+                                  static_cast<std::size_t>(symbolsCheck->value());
+        if (parsed.ec != std::errc{} || parsed.ptr != end || parsedLength < 4 || parsedLength > 128) {
+            error->copy_label("Enter a whole-number length from 4 to 128.");
+        } else if (count == 0) {
+            error->copy_label("Select at least one character type.");
+        } else if (parsedLength < count) {
+            error->copy_label("Length must allow at least one character from each selected type.");
+        } else {
+            length = parsedLength;
+            uppercase = upperCheck->value() != 0;
+            lowercase = lowerCheck->value() != 0;
+            digits = digitsCheck->value() != 0;
+            symbols = symbolsCheck->value() != 0;
+            accepted = true;
+            dialog.hide();
+            return;
+        }
+        error->show();
+        dialog.redraw();
+    };
+    auto* cancelButton = new LinkButton(240, 368, 80, 30, "Cancel", false);
+    cancelButton->callback(trampoline, bindings.add(cancel));
+    auto* generateButton = new LinkButton(340, 368, 100, 30, "Generate", true);
+    generateButton->callback(trampoline, bindings.add(submit));
+    dialog.onEnter = submit;
+    dialog.end();
+    centre(dialog);
+    dialog.show();
+    lengthField->take_focus();
+    while (dialog.shown()) Fl::wait();
+    return accepted;
 }
 
 // first-time setup with both password fields on the same screen
@@ -1669,6 +1811,106 @@ bool createPasswordScreen(const std::string& rules,
     return created;
 }
 
+bool changeMasterPasswordScreen(
+        const std::string& rules,
+        const std::function<std::string(const std::string&, const std::string&,
+                                        const std::string&)>& submit) {
+    Fl_PNG_Image hiddenSource("hidden", hiddenIcon, sizeof(hiddenIcon));
+    Fl_PNG_Image visibleSource("visible", visibleIcon, sizeof(visibleIcon));
+    std::unique_ptr<Fl_Image> hidden = makeIcon(hiddenSource, 96);
+    std::unique_ptr<Fl_Image> visible = makeIcon(visibleSource, 104);
+    BindingList bindings;
+    DialogWindow screen(kWinW, kWinH);
+    screen.copy_label("DigiWallet");
+    screen.color(bgColor());
+    new Dot(56, 38);
+    new Text(74, 28, 360, 24, "DIGIWALLET", 12, textColor(), 4, FL_HELVETICA_BOLD);
+    new Line(0, 80, kWinW);
+    new Text(180, 128, 620, 54, "Change master password", 36, textColor());
+    new Text(180, 194, 620, 34, "Verify your current password and choose a new one.",
+             17, mutedColor());
+    new Text(180, 230, 620, 38, rules, 14, mutedColor());
+
+    const char* labels[] = {"Current master password", "New master password",
+                            "Confirm new master password"};
+    Fl_Input* fields[3] = {};
+    EyeButton* eyes[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        const int y = 274 + i * 86;
+        new Text(180, y, 620, 24, labels[i], 15, mutedColor());
+        fields[i] = new LiveSecretField(180, y + 30, 620, 34);
+        eyes[i] = new EyeButton(756, y + 25, 44, 44);
+        eyes[i]->insideField = true;
+        eyes[i]->inputOwner = fields[i];
+        static_cast<LiveSecretField*>(fields[i])->embeddedEye = eyes[i];
+        eyes[i]->color(bgColor());
+        eyes[i]->image(visible.get());
+        eyes[i]->tooltip("Show password");
+        const int index = i;
+        eyes[i]->callback(trampoline, bindings.add([&, index] {
+            const bool reveal = fields[index]->type() == FL_SECRET_INPUT;
+            fields[index]->type(reveal ? FL_NORMAL_INPUT : FL_SECRET_INPUT);
+            eyes[index]->image(reveal ? hidden.get() : visible.get());
+            eyes[index]->tooltip(reveal ? "Hide password" : "Show password");
+            screen.redraw();
+        }));
+    }
+
+    auto* error = new Fl_Box(180, 540, 620, 34);
+    error->labelsize(14);
+    error->labelcolor(accentColor());
+    error->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
+    bool changed = false;
+    auto clearFields = [&] {
+        for (int i = 0; i < 3; ++i) {
+            fields[i]->value("");
+            fields[i]->type(FL_SECRET_INPUT);
+            eyes[i]->image(visible.get());
+            eyes[i]->tooltip("Show password");
+        }
+    };
+    auto save = [&] {
+        std::string current(fields[0]->value());
+        std::string replacement(fields[1]->value());
+        std::string confirmation(fields[2]->value());
+        struct Wiper {
+            std::string& value;
+            ~Wiper() { security::secureWipe(value.data(), value.size()); }
+        } wipeCurrent{current}, wipeReplacement{replacement}, wipeConfirmation{confirmation};
+
+        std::string problem;
+        try {
+            problem = submit(current, replacement, confirmation);
+        } catch (const std::exception&) {
+            problem = "The master password could not be changed. Please try again.";
+        }
+        clearFields();
+        if (problem.empty()) {
+            changed = true;
+            screen.hide();
+        } else {
+            error->copy_label(problem.c_str());
+            error->redraw();
+            fields[0]->take_focus();
+        }
+    };
+    auto* cancel = new LinkButton(180, 594, 90, 30, "Cancel", false);
+    cancel->callback(trampoline, bindings.add([&] { clearFields(); screen.hide(); }));
+    auto* change = new LinkButton(650, 594, 150, 30, "Change password", true);
+    change->callback(trampoline, bindings.add(save));
+    fields[0]->callback(trampoline, bindings.add([&] { fields[1]->take_focus(); }));
+    fields[1]->callback(trampoline, bindings.add([&] { fields[2]->take_focus(); }));
+    fields[2]->callback(trampoline, bindings.add(save));
+    screen.onEnter = save;
+    screen.end();
+    centre(screen);
+    screen.show();
+    fields[0]->take_focus();
+    while (screen.shown()) Fl::wait();
+    clearFields();
+    return changed;
+}
+
 // returning login and lock-now use the same screen
 bool unlockScreen(const std::function<bool(const std::string&)>& unlock) {
     Fl_PNG_Image hiddenSource("hidden", hiddenIcon, sizeof(hiddenIcon));
@@ -1712,7 +1954,7 @@ bool unlockScreen(const std::function<bool(const std::string&)>& unlock) {
         ++attempts;
         bool accepted = false;
         try { accepted = unlock(password); } catch (const std::exception&) {}
-        if (!password.empty()) OPENSSL_cleanse(password.data(), password.size());
+        security::secureWipe(password.data(), password.size());
         field->value("");
         field->type(FL_SECRET_INPUT); eye->image(visible.get()); eye->tooltip("Show password");
         if (accepted) { unlocked = true; screen.hide(); return; }
@@ -1792,7 +2034,7 @@ void showSavedPassword(const std::string& description, std::string_view password
 }
 
 // show saved sensitive values read-only with the same eye toggle
-void showSecret(const std::string& description, const std::string& secret,
+void showSecret(const std::string& description, std::string_view secret,
                 const std::string& iconPath) {
     prompt(Kind::Hidden, description, nullptr, secret, true, true, false, false, iconPath);
 }

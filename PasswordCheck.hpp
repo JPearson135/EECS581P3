@@ -7,7 +7,7 @@
 namespace passwords {
 
 enum class Strength { VeryWeak, Weak, Fair, Strong };
-enum class BreachStatus { NotFound, Found, Unknown };   // green, red, yellow
+enum class BreachStatus { NotFound, Found, Unknown };
 
 Strength checkStrength(std::string_view password);
 const char* strengthLabel(Strength s);
@@ -15,7 +15,7 @@ const char* strengthLabel(Strength s);
 // Never throws. Any network or parse problem returns Unknown.
 BreachStatus checkBreached(std::string_view password);
 
-// Colored circle plus a short message, for the menu to print.
+// Plain status text suitable for showing in the UI.
 std::string breachIndicator(BreachStatus s);
 
 }  // namespace passwords

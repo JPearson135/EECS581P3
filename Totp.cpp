@@ -9,10 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
-#include <memory>
-#include <openssl/core_names.h>
-#include <openssl/evp.h>
-#include <openssl/params.h>
+#include <limits>
 
 namespace {
 
@@ -40,59 +37,32 @@ bool sameName(std::string_view a, std::string_view b) {
     return true;
 }
 
-// Overwrites secret bytes so they do not linger in memory.
-void wipeBytes(std::vector<std::uint8_t>& bytes) {
-    volatile std::uint8_t* p = bytes.empty() ? nullptr : bytes.data();
-    for (std::size_t i = 0; i < bytes.size(); ++i) p[i] = 0;
-    bytes.clear();
-}
-
-// HMAC-SHA1 of `data` using `key`. Returns the 20-byte digest.
-std::vector<std::uint8_t> hmacSha1(const std::vector<std::uint8_t>& key,
-                                   const unsigned char* data, std::size_t dataSize) {
-    EVP_MAC* mac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
-    if (!mac) throw std::runtime_error("EVP_MAC_fetch failed");
-    EVP_MAC_CTX* ctx = EVP_MAC_CTX_new(mac);
-    if (!ctx) {
-        EVP_MAC_free(mac);
-        throw std::runtime_error("EVP_MAC_CTX_new failed");
+struct WipeText {
+    std::string& value;
+    ~WipeText() {
+        security::secureWipe(value.data(), value.size());
     }
-
-    OSSL_PARAM params[2] = {
-        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, const_cast<char*>("SHA1"), 0),
-        OSSL_PARAM_construct_end()};
-
-    unsigned char out[EVP_MAX_MD_SIZE];
-    std::size_t len = 0;
-
-    const bool ok = EVP_MAC_init(ctx, key.data(), key.size(), params) &&
-                    EVP_MAC_update(ctx, data, dataSize) &&
-                    EVP_MAC_final(ctx, out, &len, sizeof(out));
-
-    EVP_MAC_CTX_free(ctx);
-    EVP_MAC_free(mac);
-    if (!ok || len != 20) throw std::runtime_error("HMAC-SHA1 failed");
-    return std::vector<std::uint8_t>(out, out + len);
-}
+};
 
 // RFC 6238 / RFC 4226: 6-digit code for a given Unix time (30-second steps).
-int generateOtp(const std::vector<std::uint8_t>& secret, std::time_t now) {
+int generateOtp(const security::SecretBytes& secret, std::time_t now) {
     std::uint64_t counter = static_cast<std::uint64_t>(now) / 30;
 
-    unsigned char msg[8];
+    security::Bytes msg(8);
     for (int i = 7; i >= 0; --i) {
         msg[i] = static_cast<unsigned char>(counter & 0xFF);
         counter >>= 8;
     }
 
-    const auto hash = hmacSha1(secret, msg, sizeof(msg));
+    const auto hash = security::crypto::hmacSha1(secret, msg);
+    const unsigned char* digest = hash.data();
 
-    const int offset = hash[19] & 0x0F;  // last byte of the 20-byte digest
+    const int offset = digest[19] & 0x0F;  // last byte of the 20-byte digest
     const std::uint32_t binCode =
-        (static_cast<std::uint32_t>(hash[offset] & 0x7F) << 24) |
-        (static_cast<std::uint32_t>(hash[offset + 1]) << 16) |
-        (static_cast<std::uint32_t>(hash[offset + 2]) << 8) |
-        static_cast<std::uint32_t>(hash[offset + 3]);
+        (static_cast<std::uint32_t>(digest[offset] & 0x7F) << 24) |
+        (static_cast<std::uint32_t>(digest[offset + 1]) << 16) |
+        (static_cast<std::uint32_t>(digest[offset + 2]) << 8) |
+        static_cast<std::uint32_t>(digest[offset + 3]);
     return static_cast<int>(binCode % 1000000);
 }
 
@@ -135,7 +105,7 @@ struct Reader {
 // accept a meaningful account name and a simple address with one at sign
 bool Authenticator::validName(std::string_view name) {
     return !name.empty() && name.size() <= kMaxName && !hasControlChar(name) &&
-        name.find_first_not_of(' ') != std::string_view::npos;
+        name.front() != ' ' && name.back() != ' ';
 }
 
 bool Authenticator::validEmail(std::string_view email) {
@@ -175,48 +145,187 @@ std::optional<std::string> Authenticator::normalizePhone(std::string_view text) 
 }
 
 // The shared secret must be between 10 and 64 bytes.
-bool Authenticator::validSecret(const std::vector<std::uint8_t>& secret) {
+bool Authenticator::validSecret(const security::SecretBytes& secret) {
     return secret.size() >= kMinSecret && secret.size() <= kMaxSecret;
 }
 
 // Base32 (RFC 4648) -> bytes. Each character carries 5 bits; whenever 8 bits are collected a byte
 // is written. Spaces and dashes (how services often display keys) and trailing '=' are skipped.
-std::optional<std::vector<std::uint8_t>> Authenticator::decodeBase32(std::string_view text) {
-    std::vector<std::uint8_t> out;
-    std::uint32_t buffer = 0;
-    int bits = 0;
+std::optional<security::SecretBytes> Authenticator::decodeBase32(std::string_view text) {
     std::size_t chars = 0;
     bool padding = false;
     for (char c : text) {
         if (c == ' ' || c == '-') continue;
-        if (c == '=') { padding = true; continue; }
+        if (c == '=') {
+            padding = true;
+            continue;
+        }
+        if (padding || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                         (c >= '2' && c <= '7')))
+            return std::nullopt;
+        ++chars;
+    }
+    if (chars > std::numeric_limits<std::size_t>::max() / 5) return std::nullopt;
+    const std::size_t rest = chars % 8;
+    if (chars == 0 || rest == 1 || rest == 3 || rest == 6) return std::nullopt;
+
+    security::SecretBytes out(chars * 5 / 8);
+    std::uint32_t buffer = 0;
+    int bits = 0;
+    std::size_t written = 0;
+    for (char c : text) {
+        if (c == ' ' || c == '-') continue;
+        if (c == '=') continue;
         int value;
-        if (padding) value = -1;                                  // data after padding is not valid
-        else if (c >= 'A' && c <= 'Z') value = c - 'A';
+        if (c >= 'A' && c <= 'Z') value = c - 'A';
         else if (c >= 'a' && c <= 'z') value = c - 'a';
         else if (c >= '2' && c <= '7') value = c - '2' + 26;
-        else value = -1;
-        if (value < 0) { wipeBytes(out); return std::nullopt; }
+        else return std::nullopt;
         buffer = (buffer << 5) | static_cast<std::uint32_t>(value);
         bits += 5;
-        ++chars;
         if (bits >= 8) {
             bits -= 8;
-            out.push_back(static_cast<std::uint8_t>((buffer >> bits) & 0xFF));
+            out.data()[written++] = static_cast<unsigned char>((buffer >> bits) & 0xFF);
             buffer &= (1u << bits) - 1;  // keep only the bits not written yet
         }
     }
-    // A valid Base32 text leaves 0, 2, 4, 5 or 7 characters in its last group of 8.
-    const std::size_t rest = chars % 8;
-    if (out.empty() || rest == 1 || rest == 3 || rest == 6) {
-        wipeBytes(out);
-        return std::nullopt;
-    }
+    security::secureWipe(&buffer, sizeof(buffer));
     return out;
+}
+
+AuthOtpAuthImport::AuthOtpAuthImport() = default;
+AuthOtpAuthImport::~AuthOtpAuthImport() = default;
+AuthOtpAuthImport::AuthOtpAuthImport(AuthOtpAuthImport&&) noexcept = default;
+AuthOtpAuthImport& AuthOtpAuthImport::operator=(AuthOtpAuthImport&&) noexcept = default;
+
+std::size_t AuthOtpAuthImport::secretSize() const {
+    return secret_.size();
+}
+
+security::SecretBytes AuthOtpAuthImport::takeSecret() {
+    return std::move(secret_);
+}
+
+std::optional<AuthOtpAuthImport> Authenticator::parseOtpAuthUrl(std::string_view url) {
+    constexpr std::string_view prefix = "otpauth://totp/";
+    if (url.size() > 4096 || url.substr(0, prefix.size()) != prefix ||
+        url.find('#') != std::string_view::npos)
+        return std::nullopt;
+
+    const std::size_t queryStart = url.find('?');
+    if (queryStart == std::string_view::npos || queryStart < prefix.size())
+        return std::nullopt;
+
+    const std::string_view encodedLabel = url.substr(prefix.size(), queryStart - prefix.size());
+    std::string_view query = url.substr(queryStart + 1);
+    if (encodedLabel.empty() || encodedLabel.find('/') != std::string_view::npos || query.empty())
+        return std::nullopt;
+
+    const auto decodePart = [](std::string_view input, std::string& output, bool queryValue) {
+        const auto hexValue = [](char c) {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        output.clear();
+        output.reserve(input.size());
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(input[i]);
+            if (c == '%') {
+                if (i + 2 >= input.size()) return false;
+                const int high = hexValue(input[i + 1]);
+                const int low = hexValue(input[i + 2]);
+                if (high < 0 || low < 0) return false;
+                c = static_cast<unsigned char>((high << 4) | low);
+                i += 2;
+            } else if (queryValue && c == '+') {
+                c = ' ';
+            }
+            if (c == 0 || c < 0x20 || c == 0x7f) return false;
+            output.push_back(static_cast<char>(c));
+        }
+        return true;
+    };
+
+    std::string label;
+    if (!decodePart(encodedLabel, label, false)) return std::nullopt;
+
+    std::string secretText;
+    WipeText wipeSecret{secretText};
+    std::string issuer;
+    bool hasSecret = false, hasIssuer = false;
+    std::size_t position = 0;
+    while (position < query.size()) {
+        const std::size_t end = query.find('&', position);
+        const std::string_view parameter =
+            query.substr(position, end == std::string_view::npos ? query.size() - position
+                                                                : end - position);
+        if (parameter.empty()) return std::nullopt;
+        const std::size_t equals = parameter.find('=');
+        if (equals == std::string_view::npos) return std::nullopt;
+
+        std::string key, value;
+        WipeText wipeValue{value};
+        if (!decodePart(parameter.substr(0, equals), key, true) ||
+            !decodePart(parameter.substr(equals + 1), value, true))
+            return std::nullopt;
+
+        if (key == "secret") {
+            if (hasSecret) return std::nullopt;
+            hasSecret = true;
+            secretText = std::move(value);
+        } else if (key == "issuer") {
+            if (hasIssuer) return std::nullopt;
+            hasIssuer = true;
+            issuer = value;
+        } else if (key == "algorithm") {
+            std::string algorithm = value;
+            for (char& c : algorithm) c = lower(c);
+            if (algorithm != "sha1")
+                return std::nullopt;
+        } else if (key == "digits") {
+            if (value != "6") return std::nullopt;
+        } else if (key == "period") {
+            if (value != "30") return std::nullopt;
+        }
+
+        if (end == std::string_view::npos) break;
+        position = end + 1;
+        if (position == query.size()) return std::nullopt;
+    }
+    if (!hasSecret || secretText.empty()) return std::nullopt;
+
+    std::string accountLabel = label;
+    std::string labelIssuer;
+    const std::size_t colon = label.find(':');
+    if (colon != std::string::npos) {
+        labelIssuer = label.substr(0, colon);
+        accountLabel = label.substr(colon + 1);
+        if (labelIssuer.empty() || accountLabel.empty()) return std::nullopt;
+        if (hasIssuer && issuer != labelIssuer) return std::nullopt;
+    } else if (hasIssuer) {
+        labelIssuer = issuer;
+    }
+
+    auto secret = decodeBase32(secretText);
+    if (!secret) return std::nullopt;
+    if (!validSecret(*secret)) return std::nullopt;
+
+    AuthOtpAuthImport imported;
+    imported.name = labelIssuer.empty() ? std::move(accountLabel)
+                                        : labelIssuer + ":" + accountLabel;
+    imported.secret_ = std::move(*secret);
+    return std::optional<AuthOtpAuthImport>(std::move(imported));
 }
 
 // report format errors through the same decoder used when adding accounts
 std::string Authenticator::setupKeyProblem(std::string_view text) {
+    if (text.substr(0, 10) == "otpauth://") {
+        auto imported = parseOtpAuthUrl(text);
+        if (!imported) return "Enter a valid TOTP setup URL using SHA1, 6 digits and a 30-second period.";
+        return "";
+    }
     for (char c : text) {
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
             (c >= '2' && c <= '7') || c == ' ' || c == '-' || c == '=') continue;
@@ -224,9 +333,7 @@ std::string Authenticator::setupKeyProblem(std::string_view text) {
     }
     auto decoded = decodeBase32(text);
     if (!decoded) return "Check the setup key’s length.";
-    const bool valid = validSecret(*decoded);
-    wipeBytes(*decoded);
-    return valid ? "" : "Check the setup key’s length.";
+    return validSecret(*decoded) ? "" : "Check the setup key’s length.";
 }
 
 bool Authenticator::hasName(std::string_view name) const {
@@ -319,7 +426,7 @@ std::optional<std::map<std::string, AuthAccount>> Authenticator::parse(
 
     std::map<std::string, AuthAccount> accounts;
     auto discard = [&accounts] {
-        for (auto& entry : accounts) wipeBytes(entry.second.secret);
+        for (auto& entry : accounts) entry.second.secret.wipe();
     };
     for (std::size_t i = 0; i < count; ++i) {
         // Read the four length-prefixed fields of one account (name, email, phone, secret).
@@ -332,7 +439,7 @@ std::optional<std::map<std::string, AuthAccount>> Authenticator::parse(
         account.name.assign(reinterpret_cast<const char*>(field[0]), length[0]);
         account.email.assign(reinterpret_cast<const char*>(field[1]), length[1]);
         account.phone.assign(reinterpret_cast<const char*>(field[2]), length[2]);
-        account.secret.assign(field[3], field[3] + length[3]);
+        account.secret = security::SecretBytes(field[3], length[3]);
 
         // Re-validate exactly like addAccount() would. The stored phone must already be clean.
         std::string phone;
@@ -340,7 +447,7 @@ std::optional<std::map<std::string, AuthAccount>> Authenticator::parse(
         // No two accounts may share a name (ignoring capitals).
         for (const auto& other : accounts)
             if (sameName(other.first, account.name)) bad = true;
-        if (bad) { wipeBytes(account.secret); discard(); return std::nullopt; }
+        if (bad) { account.secret.wipe(); discard(); return std::nullopt; }
 
         const std::string key = account.name;
         accounts.emplace(key, std::move(account));
@@ -406,7 +513,7 @@ AuthLoadResult Authenticator::load() {
 // Forgets all accounts, wiping each secret first. Also used at the start of load() so a failed
 // load leaves nothing behind.
 void Authenticator::lock() {
-    for (auto& entry : accounts) wipeBytes(entry.second.secret);
+    for (auto& entry : accounts) entry.second.secret.wipe();
     accounts.clear();
     favorites_.clear();
     loaded_ = false;
@@ -434,13 +541,16 @@ AuthAddResult Authenticator::addAccount(const AuthAccount& account) {
     if (accounts.size() >= kMaxAccounts) return AuthAddResult::Full;
 
     // Store a copy that holds the cleaned-up phone number.
-    AuthAccount stored = account;
+    AuthAccount stored;
+    stored.name = account.name;
+    stored.email = account.email;
+    stored.secret = security::SecretBytes(account.secret.data(), account.secret.size());
     stored.phone = phone;
     const auto it = accounts.emplace(account.name, std::move(stored)).first;
     try {
         save();
     } catch (...) {
-        wipeBytes(it->second.secret);
+        it->second.secret.wipe();
         accounts.erase(it);  // the save failed, so the account was not stored: undo
         throw;
     }
@@ -507,7 +617,7 @@ bool Authenticator::removeAccount(const std::string& name) {
             accounts.insert(std::move(removed));  // the save failed, so the account stays: put it back
             throw;
         }
-        wipeBytes(removed.mapped().secret);  // the removed secret does not linger in memory
+        removed.mapped().secret.wipe();
         return true;
     }
     return false;

@@ -99,22 +99,22 @@ static void testGenerator() {
     }
 
     options.length = 3;
-    options.includeUppercase = false;
-    options.includeDigits = false;
-    options.includeSymbols = false;
+    options.upper = false;
+    options.digits = false;
+    options.symbols = false;
     const auto lowercase = generatePassword(options);
     check(lowercase && lowercase->size() == 3, "lowercase-only generator works");
     if (lowercase)
         check(lowercase->view().find_first_not_of("abcdefghijklmnopqrstuvwxyz") == std::string_view::npos,
               "lowercase-only output contains only lowercase letters");
 
-    options.includeLowercase = false;
+    options.lower = false;
     check(!generatePassword(options), "generator rejects no character types");
 
-    options.includeLowercase = true;
-    options.includeUppercase = false;
-    options.includeDigits = false;
-    options.includeSymbols = false;
+    options.lower = true;
+    options.upper = false;
+    options.digits = false;
+    options.symbols = false;
     options.length = 0;
     check(!generatePassword(options), "generator rejects a zero length");
 
@@ -123,18 +123,18 @@ static void testGenerator() {
 
     GenerateOptions tooShort;
     tooShort.length = 3;
-    tooShort.includeLowercase = true;
-    tooShort.includeUppercase = true;
-    tooShort.includeDigits = true;
-    tooShort.includeSymbols = true;
+    tooShort.lower = true;
+    tooShort.upper = true;
+    tooShort.digits = true;
+    tooShort.symbols = true;
     check(!generatePassword(tooShort), "generator rejects length smaller than selected types");
 
     GenerateOptions exact;
     exact.length = 4;
-    exact.includeLowercase = true;
-    exact.includeUppercase = true;
-    exact.includeDigits = true;
-    exact.includeSymbols = true;
+    exact.lower = true;
+    exact.upper = true;
+    exact.digits = true;
+    exact.symbols = true;
     check(generatePassword(exact) && generatePassword(exact)->size() == 4,
           "generator accepts the minimum length");
 }

@@ -9,7 +9,8 @@
 // * lock + tamper seal            (seal)          <- the AEAD, encrypt side
 // * check seal + unlock           (open)          <- the AEAD, decrypt side
 // * wiping secrets                (SecretBytes::wipe)
-// Only Keys.cpp call these. Features like the Wallet never see a key.
+// Keys.cpp is the only module that handles vault encryption keys. Features may use the
+// narrow digest, HMAC and wiping helpers declared in Crypto.hpp.
 
 #include "Crypto.hpp"
 #include <openssl/core_names.h>
@@ -26,6 +27,9 @@
 
 namespace security {
 
+void secureWipe(void* data, std::size_t size) noexcept {
+    if (data && size != 0) OPENSSL_cleanse(data, size);
+}
 
 // Copies some text into a SecretBytes (a buffer that wipes itself), used for passwords and plaintext
 SecretBytes SecretBytes::fromString(std::string_view text) {
@@ -35,7 +39,7 @@ SecretBytes SecretBytes::fromString(std::string_view text) {
 // Overwrites the secret with zeros, then empties the buffer.
 // OPENSSL_cleanse is used instead of memset because a compiler may delete a plain memset on memory that is "never read again". OPENSSL_CLEANSE is guaranteed not to be skipped.
 void SecretBytes::wipe() {
-    if (!data_.empty()) OPENSSL_cleanse(data_.data(), data_.size());
+    secureWipe(data_.data(), data_.size());
     data_.clear();
 }
 
@@ -59,6 +63,16 @@ struct KdfCtxDeleter {
     void operator()(EVP_KDF_CTX* ctx) const { EVP_KDF_CTX_free(ctx); }
 };
 using KdfCtx = std::unique_ptr<EVP_KDF_CTX, KdfCtxDeleter>;
+
+struct MacDeleter {
+    void operator()(EVP_MAC* mac) const { EVP_MAC_free(mac); }
+};
+using Mac = std::unique_ptr<EVP_MAC, MacDeleter>;
+
+struct MacCtxDeleter {
+    void operator()(EVP_MAC_CTX* ctx) const { EVP_MAC_CTX_free(ctx); }
+};
+using MacCtx = std::unique_ptr<EVP_MAC_CTX, MacCtxDeleter>;
 
 
 // Shared by seal() and the test-only sealWithNonce().
@@ -120,6 +134,15 @@ Bytes randomBytes(std::size_t count) {
     return out;
 }
 
+SecretBytes randomSecretBytes(std::size_t count) {
+    if (count > static_cast<std::size_t>(INT_MAX))
+        throw std::runtime_error("Requested secret is too large");
+    SecretBytes out(count);
+    if (count > 0 && RAND_bytes(out.data(), static_cast<int>(count)) != 1)
+        throw std::runtime_error("Random number generator failed");
+    return out;
+}
+
 Bytes sha256(const Bytes& data) {
     Bytes digest(32);
     unsigned int length = 0;
@@ -127,6 +150,42 @@ Bytes sha256(const Bytes& data) {
         length != digest.size())
         throw std::runtime_error("SHA-256 failed");
     return digest;
+}
+
+SecretBytes sha1(std::string_view data) {
+    SecretBytes digest(20);
+    unsigned int length = 0;
+    const void* input = data.empty() ? static_cast<const void*>("")
+                                     : static_cast<const void*>(data.data());
+    if (EVP_Digest(input, data.size(), digest.data(), &length, EVP_sha1(), nullptr) != 1 ||
+        length != digest.size())
+        throw std::runtime_error("SHA-1 failed");
+    return digest;
+}
+
+SecretBytes hmacSha1(const SecretBytes& key, const Bytes& data) {
+    Mac mac(EVP_MAC_fetch(nullptr, "HMAC", nullptr));
+    if (!mac) throw std::runtime_error("HMAC unavailable");
+    MacCtx ctx(EVP_MAC_CTX_new(mac.get()));
+    if (!ctx) throw std::runtime_error("HMAC setup failed");
+
+    char digest[] = "SHA1";
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0),
+        OSSL_PARAM_construct_end()};
+    SecretBytes output(20);
+    std::size_t length = 0;
+    if (EVP_MAC_init(ctx.get(), key.data(), key.size(), params) != 1 ||
+        (!data.empty() && EVP_MAC_update(ctx.get(), data.data(), data.size()) != 1) ||
+        EVP_MAC_final(ctx.get(), output.data(), &length, output.size()) != 1 ||
+        length != output.size())
+        throw std::runtime_error("HMAC-SHA1 failed");
+    return output;
+}
+
+bool constantTimeEqual(const SecretBytes& first, const SecretBytes& second) noexcept {
+    return first.size() == second.size() &&
+           (first.empty() || CRYPTO_memcmp(first.data(), second.data(), first.size()) == 0);
 }
 
 

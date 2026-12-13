@@ -1,12 +1,10 @@
 // AuthMenu.cpp - UI menu for the Authenticator feature.
 #include "AuthMenu.hpp"
 #include <ctime>
-#include <cstdint>
 #include <exception>
 #include <functional>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace ui {
 namespace {
@@ -14,13 +12,6 @@ namespace {
 const char* const kNotLoaded =
     "Your saved authenticator accounts could not be verified. The file may be damaged or may have been "
     "changed, so no accounts were loaded and nothing will be overwritten. Your other data is not affected.";
-
-// Overwrites secret bytes so they do not linger in memory.
-void wipe(std::vector<std::uint8_t>& bytes) {
-    volatile std::uint8_t* p = bytes.empty() ? nullptr : bytes.data();
-    for (std::size_t i = 0; i < bytes.size(); ++i) p[i] = 0;
-    bytes.clear();
-}
 
 const char* const kSaveFailed =
     "That could not be saved, so nothing was changed. Please try again.";
@@ -50,13 +41,16 @@ AuthSubmit submitAccount(Authenticator& auth) {
         account.name = name;
         account.email = email;
         account.phone = phone;
-        // A secret that is not valid Base32 stays empty and is reported as BadSecret, after the
-        // other fields have been checked.
-        if (auto secret = Authenticator::decodeBase32(secretText)) account.secret = std::move(*secret);
-        struct Wiper {
-            std::vector<std::uint8_t>& bytes;
-            ~Wiper() { wipe(bytes); }
-        } wiper{account.secret};
+        if (auto imported = Authenticator::parseOtpAuthUrl(secretText)) {
+            if (account.name.empty()) {
+                if (imported->name.size() > Authenticator::kMaxName)
+                    return {0, "The account name from this setup URL exceeds 40 characters. Enter a shorter name."};
+                account.name = std::move(imported->name);
+            }
+            account.secret = imported->takeSecret();
+        } else if (auto secret = Authenticator::decodeBase32(secretText)) {
+            account.secret = std::move(*secret);
+        }
 
         switch (auth.addAccount(account)) {
             case AuthAddResult::Added: return {};

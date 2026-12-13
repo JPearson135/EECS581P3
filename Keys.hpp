@@ -1,9 +1,11 @@
-// Keys.hpp - Key Manager. Turns the master password into encryption keys: one slow, salted derivation for the master key, then a separate key for each data file. Wipes keys from memory on lock.
+// Keys.hpp - Key Manager. Uses the master password to unwrap the vault key, then derives a
+// separate encryption key for each file. Wipes the vault key from memory on lock.
 
-// Turns the master password into encryption keys and is the ONLY code that calls the Crypto Service functions. Feature modules (cards, passwords, etc.) never see a key. They hand plaintext to encryptFile() and get a ready to save file back.
+// Feature modules never see vault keys. They hand plaintext to encryptFile() and get a ready-to-save file back.
 
-// How keys work (one slow step, then fast steps):
-// master password --scrypt (slow, salted) --> master key (once per unlock)
+// How keys work:
+// master password --scrypt (slow, salted) --> wrapping key
+// wrapping key    --AEAD--> vault master key (stored wrapped in vault.meta)
 // master key      --HKDF   (fast) --> a different key for every file save
 // The master key lives only in memory and is wiped by lock()
 
@@ -36,6 +38,10 @@ public:
     // Returns true only if the password is right. A wrong password, a missing vault.meta
     // and a changed or damaged vault.meta all look the same (false): no details leak.
     bool unlock(std::string_view password);
+
+    // Verifies the current password and atomically re-wraps the vault key with the new one.
+    // Returns false if the current password is wrong; throws if the vault is locked or saving fails.
+    bool changeMasterPassword(std::string_view currentPassword, std::string_view newPassword);
 
     // Unlocks against authenticated metadata supplied by a verified backup bundle.
     bool unlockWithMetadata(std::string_view password, const storage::Bytes& metadata);

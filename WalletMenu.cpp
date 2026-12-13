@@ -105,7 +105,7 @@ void openCard(wallet::CardWallet& cards, const std::string& label) {
                             },
                             [&] {
                                 if (const auto number = cards.revealNumber(label))
-                                    showSecret(label + " — Card number", std::string(number->view()), icon);
+                                    showSecret(label + " — Card number", number->view(), icon);
                             });
             return;
         }

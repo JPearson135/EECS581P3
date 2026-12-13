@@ -41,6 +41,8 @@ static SecretBytes secret(const std::string& s) { return SecretBytes::fromString
 
 // ---------------------------------------------------------------- Crypto Service
 static void testCrypto() {
+    check(hex(crypto::sha1("abc").data(), 20) ==
+          "a9993e364706816aba3e25717850c26c9cd0d89d", "SHA-1 known answer");
     // Known answers from the published specs prove we call OpenSSL correctly.
     {   // RFC 7914 scrypt test vector (first 32 bytes of the 64-byte answer).
         const auto key = crypto::scrypt("password", Bytes{'N', 'a', 'C', 'l'}, {10, 8, 16});
@@ -175,11 +177,11 @@ static void testKeys(const fs::path& root) {
     check(km.vaultExists() && km.unlocked(), "createVault leaves vault unlocked");
     check(throws([&] { km.createVault("Another-password-1234!"); }), "createVault never overwrites");
 
-    // vault.meta holds no secrets.
+    // vault.meta holds neither the password nor a plaintext vault key.
     const auto meta = store.read("vault.meta");
     const std::string metaText(meta->begin(), meta->end());
     check(metaText.find(pw) == std::string::npos, "password not in vault.meta");
-    check(metaText.rfind("DigiWallet-vault-v1\nscrypt\n10 8 1\n", 0) == 0, "vault.meta format");
+    check(metaText.rfind("DigiWallet-vault-v2\nscrypt\n10 8 1\n", 0) == 0, "vault.meta format");
 
     const SecretBytes data = secret("{\"cards\":[\"4111111111111111\"]}");
     const storage::Bytes file = km.encryptFile("cards.enc", data);
@@ -190,6 +192,16 @@ static void testKeys(const fs::path& root) {
     }
     check(std::search(file.begin(), file.end(), data.view().begin(), data.view().end()) == file.end(),
           "plaintext not visible in the encrypted file");
+
+    const std::string newPassword = "New-correct-password-123!";
+    check(!km.changeMasterPassword("Wrong-current-password!", newPassword),
+          "wrong current password cannot change the vault password");
+    check(km.unlocked(), "wrong current password leaves the open vault unlocked");
+    check(km.changeMasterPassword(pw, newPassword), "master password changes");
+    check(km.unlocked(), "password change keeps the vault unlocked");
+    const auto unchangedData = km.decryptFile("cards.enc", file);
+    check(unchangedData && unchangedData->view() == data.view(),
+          "password change preserves encrypted vault data");
 
     // Tampering: change any single byte anywhere in the file.
     bool allCaught = true;
@@ -208,19 +220,19 @@ static void testKeys(const fs::path& root) {
     check(!km.unlocked(), "lock wipes the key");
     check(throws([&] { km.decryptFile("cards.enc", file); }), "locked vault cannot decrypt");
     check(!km.unlock("Wrong-password-entirely!"), "wrong password rejected");
-    check(!km.unlock("correct-horse-battery-staple!"), "password is case sensitive");
+    check(!km.unlock(pw), "old password is rejected after change");
     check(!km.unlock(""), "empty password rejected");
     check(!km.unlocked(), "still locked after failures");
 
     KeyManager again(store, fast);
-    check(again.unlock(pw) && again.unlocked(), "right password unlocks (new session)");
+    check(again.unlock(newPassword) && again.unlocked(), "new password unlocks (new session)");
     const auto back = again.decryptFile("cards.enc", file);
     check(back && back->view() == data.view(), "data written earlier decrypts after re-unlock");
 
     // A different vault cannot read this vault's file.
     storage::SecureFileStore store2(root / "vault2");
     KeyManager km2(store2, fast);
-    km2.createVault(pw);  // same password, different random salt
+    km2.createVault(newPassword);  // same password, different random vault key
     check(!km2.decryptFile("cards.enc", file), "same password, different vault: cannot decrypt");
 
     // vault.meta tampering: every single-byte change makes unlock fail.
@@ -230,7 +242,7 @@ static void testKeys(const fs::path& root) {
         storage::Bytes t = original; t[i] ^= 0x01;
         store.write("vault.meta", t);
         KeyManager k(store, fast);
-        if (k.unlock(pw)) metaCaught = false;
+        if (k.unlock(newPassword)) metaCaught = false;
     }
     check(metaCaught, "any changed byte in vault.meta blocks unlock");
     // Even a harmless-looking edit (an extra space that parses to the same numbers) is refused:
@@ -240,7 +252,7 @@ static void testKeys(const fs::path& root) {
         t.replace(t.find("10 8 1"), 6, "10  8 1");
         store.write("vault.meta", storage::Bytes(t.begin(), t.end()));
         KeyManager k(store, fast);
-        check(!k.unlock(pw), "whitespace-only change to vault.meta blocks unlock");
+        check(!k.unlock(newPassword), "whitespace-only change to vault.meta blocks unlock");
     }
     // Truncated / garbage / oversized-cost meta must fail quietly, not crash or hang.
     for (const std::string& junk :
@@ -248,11 +260,45 @@ static void testKeys(const fs::path& root) {
           std::string("DigiWallet-vault-v1\nscrypt\n30 32 16\n") + std::string(32, '0') + "\n" + std::string(80, '0') + "\n"}) {
         store.write("vault.meta", storage::Bytes(junk.begin(), junk.end()));
         KeyManager k(store, fast);
-        check(!k.unlock(pw), "garbage vault.meta fails safely");
+        check(!k.unlock(newPassword), "garbage vault.meta fails safely");
     }
     store.write("vault.meta", original);
     KeyManager restored(store, fast);
-    check(restored.unlock(pw), "restoring vault.meta restores access");
+    check(restored.unlock(newPassword), "restoring vault.meta restores access");
+}
+
+static void testLegacyPasswordChange(const fs::path& root) {
+    const crypto::ScryptParams fast{10, 8, 1};
+    const std::string oldPassword = "Legacy-correct-password-1!";
+    const std::string newPassword = "Migrated-correct-password-2!";
+    storage::SecureFileStore store(root / "legacy-vault");
+
+    const Bytes salt = crypto::randomBytes(crypto::kSaltSize);
+    const SecretBytes master = crypto::scrypt(oldPassword, salt, fast);
+    const SecretBytes checkKey =
+        crypto::hkdfSha256(master, salt, "DigiWallet/keycheck/v1", crypto::kKeySize);
+    const std::string header = "DigiWallet-vault-v1\nscrypt\n10 8 1\n" +
+                               hex(salt.data(), salt.size()) + "\n";
+    const Bytes aad(header.begin(), header.end());
+    const Bytes sealed = crypto::seal(checkKey,
+        SecretBytes::fromString("DigiWallet-keycheck-v1"), aad);
+    const std::string metadata = header + hex(sealed.data(), sealed.size()) + "\n";
+    store.write("vault.meta", Bytes(metadata.begin(), metadata.end()));
+
+    KeyManager keys(store, fast);
+    check(keys.unlock(oldPassword), "legacy v1 vault still unlocks");
+    const SecretBytes plain = SecretBytes::fromString("legacy feature data");
+    const Bytes encrypted = keys.encryptFile("cards.enc", plain);
+    store.write("cards.enc", encrypted);
+    check(keys.changeMasterPassword(oldPassword, newPassword),
+          "legacy vault migrates while changing the password");
+
+    KeyManager migrated(store, fast);
+    check(!migrated.unlock(oldPassword), "legacy password no longer unlocks after migration");
+    check(migrated.unlock(newPassword), "new password unlocks the migrated vault");
+    const auto recovered = migrated.decryptFile("cards.enc", encrypted);
+    check(recovered && recovered->view() == plain.view(),
+          "legacy encrypted data remains available after migration");
 }
 
 // Real settings: make sure the production cost works and is not absurdly slow.
@@ -286,6 +332,7 @@ int main(int argc, char** argv) {
     testCrypto();
     testStorage(root);
     testKeys(root);
+    testLegacyPasswordChange(root);
     testInstanceLock(root);
     if (argc > 1 && std::string(argv[1]) == "--slow") testProductionCost(root);
     fs::remove_all(root);

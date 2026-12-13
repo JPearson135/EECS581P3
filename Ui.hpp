@@ -29,7 +29,13 @@ void addPasswordEntryForm(const PasswordSubmit& onSubmit,
                           const std::string& site = "", const std::string& username = "",
                           std::string_view password = {}, const std::string& notes = "",
                           bool editing = false);
+bool choosePasswordGeneratorOptions(std::size_t& length, bool& uppercase, bool& lowercase,
+                                    bool& digits, bool& symbols);
 bool createPasswordScreen(const std::string& rules, const std::function<std::string(const std::string&, const std::string&)>& submit);
+bool changeMasterPasswordScreen(
+    const std::string& rules,
+    const std::function<std::string(const std::string&, const std::string&,
+                                    const std::string&)>& submit);
 bool unlockScreen(const std::function<bool(const std::string&)>& unlock);
 void init();
 void setIdleLock(int seconds, std::function<void()> onIdle);
@@ -49,7 +55,7 @@ void showPasswordDetails(const std::string& text, const std::function<void()>& e
 // map wallet network metadata to an asset path for display
 const char* cardNetworkIcon(wallet::CardNetwork network);
 void showSavedPassword(const std::string& description, std::string_view password);
-void showSecret(const std::string& description, const std::string& secret,
+void showSecret(const std::string& description, std::string_view secret,
                 const std::string& iconPath = "");
 void notImplemented(const std::string& feature);
 bool confirm(const std::string& question);

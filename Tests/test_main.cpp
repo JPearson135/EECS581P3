@@ -1,6 +1,8 @@
 // Tests the master password rules. Creating and unlocking the vault is tested in test_security.
 #include "../IdleTimer.hpp"
+#include "../Totp.hpp"
 #include "../Vault.hpp"
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -23,5 +25,23 @@ int main() {
     require(!security::validMasterPassword("ABCDEFGHIJKLMNOP!"));  // missing lowercase
     require(!security::validMasterPassword("Abcdefghijklmnop1"));  // missing special character
     require(!security::validMasterPassword(std::string(1025, 'a') + "A!"));  // too long
-    std::cout << "Master password rules tests passed\n";
+
+    auto imported = Authenticator::parseOtpAuthUrl(
+        "otpauth://totp/Example%3Ajdoe?secret=JBSWY3DPEHPK3PXP&issuer=Example"
+        "&algorithm=SHA1&digits=6&period=30");
+    require(imported.has_value());
+    require(imported->name == "Example:jdoe");
+    require(imported->secretSize() == 10);
+    auto importedSecret = imported->takeSecret();
+    importedSecret.wipe();
+    require(!Authenticator::parseOtpAuthUrl(
+        "otpauth://hotp/Example%3Ajdoe?secret=JBSWY3DPEHPK3PXP"));
+    require(!Authenticator::parseOtpAuthUrl(
+        "otpauth://totp/Example%3Ajdoe?secret=JBSWY3DPEHPK3PXP&algorithm=SHA256"));
+    require(!Authenticator::parseOtpAuthUrl(
+        "otpauth://totp/Example%3Ajdoe?secret=JBSWY3DPEHPK3PXP&issuer=Other"));
+    require(Authenticator::setupKeyProblem(
+        "otpauth://totp/Example%3Ajdoe?secret=JBSWY3DPEHPK3PXP").empty());
+
+    std::cout << "Core feature tests passed\n";
 }

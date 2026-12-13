@@ -90,6 +90,8 @@ down why in the documentation file.
 | `make test` | Master-password rule tests (`Tests/test_main.cpp`) |
 | `make test-security` | Tests for encryption, key handling, file storage and the one-copy lock. Does not need FLTK. |
 | `make test-wallet` | Tests for the bank card wallet. Does not need FLTK. |
+| `make test-passwords` | Tests for password storage and generation. Does not need FLTK. |
+| `make test-authenticator` | RFC 6238 TOTP vectors and authenticator checks. Does not need FLTK. |
 | `make test-backup` | Tests for secure backup creation, validation and restoration. Does not need FLTK. |
 | `make test-all` | All of the above |
 | `make debug` | Builds `DigiWallet_debug` with memory-error checking turned on |
@@ -99,27 +101,41 @@ down why in the documentation file.
 Where your data lives: `$HOME/.digiwallet/` (only you can open it). While developing, `make wipe`
 wipes the vault and starts fresh. **That deletes all stored data and cannot be undone.**
 
+## Password generator and authenticator setup
+
+The password generator lets you choose a length and whether to include uppercase letters, lowercase
+letters, digits, or symbols. It guarantees at least one character from every selected category. The
+password manager offers strength and breach checks from a saved password's details.
+
+When adding an authenticator account, enter either a Base32 setup key or an `otpauth://totp/` URL.
+URLs must use SHA1, six digits, and a 30-second period; the account name is taken from the URL label
+if you leave it blank. An email address or phone number is still required.
+
 ## How the master password and the vault work now (Requirements 1 to 4)
 
 First launch asks for a hidden password and confirmation. The policy is at least 16 characters, including an
 uppercase ASCII letter (A-Z), a lowercase ASCII letter (a-z), and an ASCII non-alphanumeric character (such as !
-or @; spaces also qualify). A digit is not required. The maximum is 1024 bytes. Invalid passwords or a mismatched
+or @). A digit is not required. The maximum is 1024 bytes. Invalid passwords or a mismatched
 confirmation ask again; Cancel exits without saving.
 
-Creating the vault writes `$HOME/.digiwallet/vault.meta`. That file holds only a random salt, the scrypt cost
-settings and a small encrypted "key check" (no password and no key). Later launches ask for the password and
-unlock the vault by decrypting that key check (5 tries, then the program closes). Wallet data is saved in
-`cards.enc`, encrypted with AES-256-GCM using a key derived from your master password. The password is never saved or logged.
+Creating the vault writes `$HOME/.digiwallet/vault.meta`. It stores a random salt, the scrypt cost
+settings, and the vault key encrypted under a key derived from your master password. The password and
+plaintext vault key are never saved. Later launches ask for the password and unlock the vault by decrypting
+the wrapped key (5 tries, then the program closes). Data files are encrypted with AES-256-GCM under keys
+derived from the unlocked vault key.
 
 Good to know:
 - **Only one copy at a time.** DigiWallet locks its data folder, so a second window shows a message and closes.
-- **Lock now** (Security menu) forgets the key and every card number in memory and asks for the password again.
+- **Lock now** (Security menu) forgets the key and sensitive data in memory and asks for the password again.
+  The vault also locks after five minutes without activity.
+- **Change master password** (Security menu) verifies your current password and atomically protects the same
+  vault key with the new password. Encrypted data files remain unchanged and accessible.
 - **Old development folders:** the earlier prototype saved `master.verifier` and made the folder open to others.
   The program now refuses a folder that is not private. If you see "Data folder is not private", run
   `chmod 700 ~/.digiwallet`. Or, if you do not need the old data, run `rm -rf ~/.digiwallet` and start fresh.
   The old `master.verifier` file is no longer used and can be deleted.
 - **Backup recovery:** enter the master password that was used when the backup was created. This also works
    after `make wipe` or on a new installation; after restoring, use that original password to unlock the vault.
-- No password reset or auto-lock setting exists.
+- No password reset setting exists.
 
 The reasons behind each choice are in the documentation file (`DigiWallet_Security_Foundation_Guide.docx`).

@@ -1,6 +1,9 @@
 // test_backup.cpp - tests for backup creation, validation and restoration.
 // Run with: make test-backup   (does not need FLTK)
 #include "../Backup.hpp"
+#include "../Passwords.hpp"
+#include "../Totp.hpp"
+#include "../Wallet.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -142,6 +145,59 @@ static void testBackup(const fs::path& root) {
     fs::remove(blockedTemp);
 }
 
+static void testFeatureReloadAfterRestore(const fs::path& root) {
+    const fs::path backupPath = root / "feature-restore.dwbak";
+    storage::SecureFileStore store(root / "feature-vault");
+    security::KeyManager keys(store, security::crypto::ScryptParams{10, 8, 1});
+    keys.createVault("Feature-restore-test-password-1!");
+    wallet::CardWallet cards(keys, store);
+    passwords::PasswordManager passwordEntries(keys, store);
+    Authenticator auth(keys, store);
+    backup::BackupService backups(keys, store);
+
+    check(cards.load() == wallet::LoadResult::Ok, "cards load before restore test");
+    check(passwordEntries.load() == passwords::LoadResult::Ok,
+          "passwords load before restore test");
+    check(auth.load() == AuthLoadResult::Ok, "authenticator loads before restore test");
+    check(cards.add("Main card", "Test User", "4111111111111111", "12/29") ==
+              wallet::AddResult::Added,
+          "initial card is saved");
+    check(passwordEntries.add("example.com", "user", "private-password", "") ==
+              passwords::AddResult::Added,
+          "initial password is saved");
+    AuthAccount account;
+    account.name = "Main account";
+    account.email = "test@example.com";
+    account.secret = security::SecretBytes::fromString("authenticator-secret");
+    check(auth.addAccount(account) == AuthAddResult::Added, "initial authenticator is saved");
+    check(backups.create(backupPath) == backup::CreateResult::Ok,
+          "backup with real feature data is created");
+
+    check(cards.add("Extra card", "Test User", "5555555555554444", "12/29") ==
+              wallet::AddResult::Added,
+          "post-backup card change is saved");
+    check(passwordEntries.add("other.example", "user", "another-password", "") ==
+              passwords::AddResult::Added,
+          "post-backup password change is saved");
+    account.name = "Extra account";
+    account.secret = security::SecretBytes::fromString("another-auth-secret");
+    check(auth.addAccount(account) == AuthAddResult::Added,
+          "post-backup authenticator change is saved");
+    check(backups.restore(backupPath) == backup::RestoreResult::Ok,
+          "feature backup restores successfully");
+
+    check(cards.load() == wallet::LoadResult::Ok, "cards reload after restore");
+    check(passwordEntries.load() == passwords::LoadResult::Ok, "passwords reload after restore");
+    check(auth.load() == AuthLoadResult::Ok, "authenticator reloads after restore");
+    check(cards.size() == 1 && cards.list().front().label == "Main card",
+          "reloaded cards reflect restored data");
+    check(passwordEntries.size() == 1 &&
+              passwordEntries.list().front().site == "example.com",
+          "reloaded passwords reflect restored data");
+    check(auth.size() == 1 && auth.list().front().name == "Main account",
+          "reloaded authenticator reflects restored data");
+}
+
 int main() {
     char directory[] = "/tmp/digiwallet-backup-XXXXXX";
     char* rootName = ::mkdtemp(directory);
@@ -152,6 +208,7 @@ int main() {
     const fs::path root(rootName);
     try {
         testBackup(root);
+        testFeatureReloadAfterRestore(root);
     } catch (const std::exception& error) {
         ++failures;
         std::cout << "FAIL: unexpected exception: " << error.what() << "\n";

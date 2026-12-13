@@ -3,7 +3,6 @@
 #include "PasswordCheck.hpp"
 #include "Crypto.hpp"      // for security::SecretBytes (adjust to your include path)
 #include <algorithm>
-#include <cstdint>
 #include <curl/curl.h>
 #include <mutex>
 
@@ -23,45 +22,16 @@ bool isCommon(std::string_view pw) {
     return false;
 }
 
-// ---------- SHA-1 (HIBP needs it) ----------
-std::uint32_t rol(std::uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
-
-// Returns 40 uppercase hex characters. The padded copy of the password lives in a
-// SecretBytes, so it wipes itself.
+// Returns 40 uppercase hex characters; the digest buffer wipes itself when released.
 std::string sha1Hex(std::string_view in) {
-    const std::size_t padded = ((in.size() + 9 + 63) / 64) * 64;
-    security::SecretBytes msg(padded);
-    unsigned char* m = msg.data();
-    std::fill(m, m + padded, 0);
-    std::copy(in.begin(), in.end(), m);
-    m[in.size()] = 0x80;
-    const std::uint64_t bits = static_cast<std::uint64_t>(in.size()) * 8;
-    for (int i = 0; i < 8; ++i) m[padded - 1 - i] = static_cast<unsigned char>(bits >> (8 * i));
-
-    std::uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
-    for (std::size_t off = 0; off < padded; off += 64) {
-        std::uint32_t w[80];
-        for (int i = 0; i < 16; ++i)
-            w[i] = (std::uint32_t(m[off + 4 * i]) << 24) | (std::uint32_t(m[off + 4 * i + 1]) << 16) |
-                   (std::uint32_t(m[off + 4 * i + 2]) << 8) | std::uint32_t(m[off + 4 * i + 3]);
-        for (int i = 16; i < 80; ++i) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-
-        std::uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-        for (int i = 0; i < 80; ++i) {
-            std::uint32_t f, k;
-            if (i < 20)      { f = (b & c) | (~b & d);          k = 0x5A827999; }
-            else if (i < 40) { f = b ^ c ^ d;                   k = 0x6ED9EBA1; }
-            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
-            else             { f = b ^ c ^ d;                   k = 0xCA62C1D6; }
-            std::uint32_t t = rol(a, 5) + f + e + k + w[i];
-            e = d; d = c; c = rol(b, 30); b = a; a = t;
-        }
-        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
-    }
+    const auto digest = security::crypto::sha1(in);
     static const char* hex = "0123456789ABCDEF";
     std::string out;
-    for (std::uint32_t word : h)
-        for (int shift = 28; shift >= 0; shift -= 4) out.push_back(hex[(word >> shift) & 0xF]);
+    out.reserve(40);
+    for (std::size_t i = 0; i < digest.size(); ++i) {
+        out.push_back(hex[digest.data()[i] >> 4]);
+        out.push_back(hex[digest.data()[i] & 0x0F]);
+    }
     return out;
 }
 
@@ -162,9 +132,9 @@ BreachStatus checkBreached(std::string_view password) {
 
 std::string breachIndicator(BreachStatus s) {
     switch (s) {
-        case BreachStatus::Found:    return "\033[31m\xE2\x97\x8F\033[0m  Found in a known data breach. Don't use this one.";
-        case BreachStatus::NotFound: return "\033[32m\xE2\x97\x8F\033[0m  Not found in known breaches.";
-        case BreachStatus::Unknown:  return "\033[33m\xE2\x97\x8F\033[0m  Couldn't check (no connection or service error).";
+        case BreachStatus::Found:    return "Found in a known data breach. Don't use this password.";
+        case BreachStatus::NotFound: return "Not found in known breaches.";
+        case BreachStatus::Unknown:  return "Could not check: no connection or service error.";
     }
     return "";
 }

@@ -7,7 +7,7 @@
 #include <exception>
 #include <iostream>
 #include <optional>
-#include <openssl/crypto.h>
+#include <string>
 #include "AuthMenu.hpp"
 #include "Backup.hpp"
 #include "Keys.hpp"
@@ -25,7 +25,7 @@ constexpr int kIdleSeconds = 300;
 struct SensitiveText {
     std::string value;
     ~SensitiveText() {
-        if (!value.empty()) OPENSSL_cleanse(value.data(), value.size());
+        security::secureWipe(value.data(), value.size());
     }
 };
 
@@ -72,16 +72,20 @@ void requestLock(bool& lockRequested) {
 }
 
 // Security menu: "Lock now" closes the window; main() then asks for the master password again.
-ui::Menu securityMenu(bool& lockRequested) {
+ui::Menu securityMenu(security::KeyManager& keys, bool& lockRequested) {
     ui::Menu menu("Security");
-    menu.add("Change master password", [] { ui::notImplemented("Change master password"); });
+    menu.add("Change master password", [&keys] {
+        if (security::changeMasterPassword(keys))
+            ui::showMessage("Master password changed.");
+    });
     menu.addBottomIconAction("Lock now", [&lockRequested] {
         requestLock(lockRequested);
     });
     return menu;
 }
 
-ui::Menu backupMenu(backup::BackupService& backups, wallet::CardWallet& cards) {
+ui::Menu backupMenu(backup::BackupService& backups, wallet::CardWallet& cards,
+                     passwords::PasswordManager& passwordEntries, Authenticator& auth) {
     ui::Menu menu("Backup");
     menu.add("Create backup", [&backups] {
         const auto suggested =
@@ -101,7 +105,7 @@ ui::Menu backupMenu(backup::BackupService& backups, wallet::CardWallet& cards) {
                 break;
         }
     });
-    menu.add("Restore backup", [&backups, &cards] {
+    menu.add("Restore backup", [&backups, &cards, &passwordEntries, &auth] {
         const auto source = chooseBackupPath(Fl_File_Chooser::SINGLE,
                                              "Open DigiWallet backup");
         if (!source) return;
@@ -111,12 +115,23 @@ ui::Menu backupMenu(backup::BackupService& backups, wallet::CardWallet& cards) {
                            password.value, true))
             return;
         switch (backups.restore(*source, password.value)) {
-            case backup::RestoreResult::Ok:
-                if (cards.load() == wallet::LoadResult::Ok)
+            case backup::RestoreResult::Ok: {
+                const auto cardsResult = cards.load();
+                const auto passwordsResult = passwordEntries.load();
+                const auto authResult = auth.load();
+                if (cardsResult == wallet::LoadResult::Ok &&
+                    passwordsResult == passwords::LoadResult::Ok &&
+                    authResult == AuthLoadResult::Ok)
                     ui::showMessage("Backup restored.");
-                else
-                    ui::showMessage("Backup restored, but the cards file could not be loaded.");
+                else {
+                    std::string message = "Backup restored, but some restored data could not be loaded:";
+                    if (cardsResult != wallet::LoadResult::Ok) message += "\n- Cards";
+                    if (passwordsResult != passwords::LoadResult::Ok) message += "\n- Passwords";
+                    if (authResult != AuthLoadResult::Ok) message += "\n- Authenticator";
+                    ui::showMessage(message);
+                }
                 break;
+            }
             case backup::RestoreResult::Locked:
                 ui::showMessage("Unlock the vault before restoring a backup.");
                 break;
@@ -166,8 +181,8 @@ int main() {
             root.addSubmenu("Passwords", ui::passwordMenu(passwordEntries));
             root.addSubmenu("Authenticator", ui::authMenu(auth));
             root.addSubmenu("Wallet", ui::walletMenu(cards));
-            root.addSubmenu("Backup", backupMenu(backups, cards));
-            root.addSubmenu("Security", securityMenu(lockRequested));
+            root.addSubmenu("Backup", backupMenu(backups, cards, passwordEntries, auth));
+            root.addSubmenu("Security", securityMenu(keys, lockRequested));
             ui::setIdleLock(kIdleSeconds, [&lockRequested] { requestLock(lockRequested); });
             root.run();
             ui::clearIdleLock();
@@ -181,8 +196,8 @@ int main() {
         }
     } catch (const std::exception& e) {
         std::cerr << "DigiWallet error: " << e.what() << "\n";
-        ui::showMessage(std::string("DigiWallet could not open its data folder.\n\n") + e.what() +
-                        "\n\nIf the message mentions permissions, run:  chmod 700 ~/.digiwallet");
+        ui::showMessage(std::string("DigiWallet could not continue because of an error.\n\n") +
+                        e.what());
         return 1;
     }
 }

@@ -3,6 +3,7 @@
 #include "Passwords.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <stdexcept>
 #include <utility>
 
@@ -181,27 +182,30 @@ std::optional<std::vector<PasswordManager::Entry>> PasswordManager::parse(const 
 PasswordManager::PasswordManager(security::KeyManager& keys, storage::SecureFileStore& store)
     : keys_(keys), store_(store) {}
 
-// TODO (Req 6): load() - copy CardWallet::load(). Locked if the vault is locked; missing file = empty list;
-//   decryptFile + parse; any failure = Damaged (nothing loaded).
+// A damaged or unreadable file leaves the manager empty and unloaded.
 LoadResult PasswordManager::load() {
+    lock();
     if (!keys_.unlocked()) return LoadResult::Locked;
+    try {
+        auto raw = store_.read(kFileName);
+        if (!raw) {  // no file yet = empty list
+            loaded_ = true;
+            return LoadResult::Ok;
+        }
 
-    auto raw = store_.read(kFileName);
-    if (!raw) {                         // no file yet = empty list
-        entries_.clear();
+        auto plain = keys_.decryptFile(kFileName, *raw);
+        if (!plain) return LoadResult::Damaged;
+
+        auto parsed = parse(*plain);
+        if (!parsed) return LoadResult::Damaged;
+
+        entries_ = std::move(*parsed);
         loaded_ = true;
         return LoadResult::Ok;
+    } catch (const std::exception&) {
+        lock();
+        return LoadResult::Damaged;
     }
-
-    auto plain = keys_.decryptFile(kFileName, *raw);
-    if (!plain) return LoadResult::Damaged;
-
-    auto parsed = parse(*plain);
-    if (!parsed) return LoadResult::Damaged;
-
-    entries_ = std::move(*parsed);
-    loaded_ = true;
-    return LoadResult::Ok;
 }
 
 // lock() - clear entries_ (passwords wipe themselves) and set loaded_ = false.
@@ -228,7 +232,7 @@ int PasswordManager::indexOf(std::string_view site, std::string_view username) c
 //   Duplicate, Full; push_back, then save(); if save() throws, pop_back() and rethrow.
 AddResult PasswordManager::add(std::string_view site, std::string_view username,
                                std::string_view password, std::string_view notes) {
-    if (!loaded_) throw std::logic_error("password manager not loaded");
+    if (!loaded_) throw std::runtime_error("password manager not loaded");
     if (!validSite(site))         return AddResult::BadSite;
     if (!validUsername(username)) return AddResult::BadUsername;
     if (!validPassword(password)) return AddResult::BadPassword;
@@ -255,7 +259,7 @@ AddResult PasswordManager::add(std::string_view site, std::string_view username,
 
 // TODO: remove() - like CardWallet::remove(): erase, save(), put it back if save() throws.
 bool PasswordManager::remove(std::string_view site, std::string_view username) {
-    if (!loaded_) throw std::logic_error("password manager not loaded");
+    if (!loaded_) throw std::runtime_error("password manager not loaded");
     int i = indexOf(site, username);
     if (i < 0) return false;
 
@@ -273,7 +277,7 @@ bool PasswordManager::remove(std::string_view site, std::string_view username) {
 // TODO: changePassword() - validPassword or throw; replace the password, save(), restore the old one on failure.
 bool PasswordManager::changePassword(std::string_view site, std::string_view username,
                                      std::string_view newPassword) {
-    if (!loaded_) throw std::logic_error("password manager not loaded");
+    if (!loaded_) throw std::runtime_error("password manager not loaded");
     if (!validPassword(newPassword)) throw std::invalid_argument("Password failed to validate.");
 
     int i = indexOf(site, username);
@@ -293,7 +297,7 @@ bool PasswordManager::changePassword(std::string_view site, std::string_view use
 
 // TODO (Req 6): list() - throw if not loaded; return site, username, notes for every entry (never the password).
 std::vector<EntrySummary> PasswordManager::list() const {
-    if (!loaded_) throw std::logic_error("password manager not loaded");
+    if (!loaded_) throw std::runtime_error("password manager not loaded");
     std::vector<EntrySummary> out;
     out.reserve(entries_.size());
     for (const Entry& e : entries_) {
@@ -312,7 +316,7 @@ std::vector<EntrySummary> PasswordManager::list() const {
 //   (SecretBytes cannot be copied: build a new one from data() and size().)
 std::optional<security::SecretBytes> PasswordManager::revealPassword(std::string_view site,
                                                                      std::string_view username) const {
-    if (!loaded_) throw std::logic_error("password manager not loaded");
+    if (!loaded_) throw std::runtime_error("password manager not loaded");
     int i = indexOf(site, username);
     if (i < 0) return std::nullopt;
 
@@ -379,9 +383,6 @@ AddResult PasswordManager::update(std::string_view oldSite, std::string_view old
 
 // ------------------------------------------------------------------ password generator
 
-// TODO (Req 7): generatePassword() - reject no types chosen or length < number of chosen types (and > kMaxPassword);
-//   pick one random character from each chosen type, fill the rest from all chosen types,
-//   shuffle; use security::crypto::randomBytes (never rand()) and avoid modulo bias (discard values that skew the pick).
 namespace {
 // Uniform random number in [0, n), n between 1 and 256, with no modulo bias.
 std::size_t randomBelow(std::size_t n) {

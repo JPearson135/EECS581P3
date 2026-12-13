@@ -1,10 +1,8 @@
 // PasswordMenu.cpp - UI menu for the Password Manager feature.
 #include "PasswordMenu.hpp"
-#include <charconv>
 #include <exception>
 #include <functional>
 #include <optional>
-#include <openssl/crypto.h>
 #include <string>
 
 namespace ui {
@@ -15,13 +13,6 @@ const char* const kNotLoaded =
     "changed, so no entries were loaded and nothing will be overwritten.";
 const char* const kActionFailed =
     "That request could not be completed. Please try again.";
-
-struct SensitiveText {
-    std::string value;
-    ~SensitiveText() {
-        if (!value.empty()) OPENSSL_cleanse(value.data(), value.size());
-    }
-};
 
 bool ready(const passwords::PasswordManager& manager) {
     if (manager.loaded()) return true;
@@ -86,27 +77,21 @@ void viewEntry(passwords::PasswordManager& manager, const passwords::EntrySummar
     });
 }
 void generatePassword() {
-    std::string lengthText;
-    if (!askText("Password length (4–128):", lengthText, "16")) return;
-    std::size_t length = 0;
-    const char* begin = lengthText.data();
-    const char* end = begin + lengthText.size();
-    const auto parsed = std::from_chars(begin, end, length);
-    if (parsed.ec != std::errc{} || parsed.ptr != end) {
-        showMessage("Enter a whole-number password length.");
-        return;
-    }
-
+    std::size_t length = 16;
+    bool upper = true, lower = true, digits = true, symbols = true;
+    if (!choosePasswordGeneratorOptions(length, upper, lower, digits, symbols)) return;
     passwords::GenerateOptions options;
     options.length = length;
+    options.upper = upper;
+    options.lower = lower;
+    options.digits = digits;
+    options.symbols = symbols;
     auto password = passwords::generatePassword(options);
     if (!password) {
-        showMessage("Choose a length from 4 to 128 characters.");
+        showMessage("The selected password options could not be used.");
         return;
     }
-    SensitiveText text;
-    text.value.assign(password->view());
-    showSecret("Generated password", text.value);
+    showSecret("Generated password", password->view());
 }
 
 } // namespace

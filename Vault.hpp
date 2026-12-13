@@ -14,4 +14,7 @@ bool validMasterPassword(const std::string& password);
 // Returns true only when "keys" is unlocked. Returns false if the user cancels, fails 5 times,
 // or the vault cannot be checked.
 bool unlockVault(KeyManager& keys);
+
+// Shows the verified password-change flow while the vault is unlocked.
+bool changeMasterPassword(KeyManager& keys);
 }

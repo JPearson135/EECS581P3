@@ -1,7 +1,6 @@
 // Vault.cpp - master password rules and the login gate.
 #include "Vault.hpp"
 #include "Ui.hpp"
-#include <openssl/crypto.h>
 #include <exception>
 #include <string>
 
@@ -10,7 +9,7 @@ namespace {
 // Clear sensitive string data when it leaves scope.
 struct Secret {
     std::string value;
-    ~Secret() { if (!value.empty()) OPENSSL_cleanse(value.data(), value.size()); }
+    ~Secret() { secureWipe(value.data(), value.size()); }
 };
 }
 bool validMasterPassword(const std::string& password) {
@@ -54,6 +53,25 @@ bool unlockFlow(KeyManager& keys) {
 }
 
 }
+
+bool changeMasterPassword(KeyManager& keys) {
+    return ui::changeMasterPasswordScreen(kRules,
+        [&](const std::string& current, const std::string& replacement,
+            const std::string& confirmation) -> std::string {
+            if (!validMasterPassword(replacement)) return kRules;
+            if (replacement != confirmation) return "The new passwords do not match.";
+            if (replacement == current)
+                return "Choose a new master password different from the current one.";
+            try {
+                if (!keys.changeMasterPassword(current, replacement))
+                    return "The current master password is incorrect.";
+            } catch (const std::exception&) {
+                return "Could not change the master password. Check storage availability and try again.";
+            }
+            return "";
+        });
+}
+
 bool unlockVault(KeyManager& keys) {
     try {
         // An existing vault means this is an unlock; otherwise begin first-run setup.
