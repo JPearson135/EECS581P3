@@ -1076,8 +1076,8 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
     if (kind == Kind::SavedPassword) {
         auto* strengthCheck = new LinkButton(pad, y, 116, 30, "Check strength", false);
         auto* breachCheck = new LinkButton(pad + 120, y, 126, 30, "Check breaches", false);
-        auto* result = new Fl_Box(pad + 252, y, width - pad - primaryW - 16 - (pad + 252), 22);
-        result->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+        auto* result = new Fl_Box(pad + 252, y, width - pad - primaryW - 16 - (pad + 252), 44);
+        result->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
         result->labelfont(FL_HELVETICA_BOLD);
         result->labelsize(15);
         result->labelcolor(accentColor());
@@ -1085,7 +1085,7 @@ bool prompt(Kind kind, const std::string& message, std::string* value,
         auto showResult = [strengthCheck, breachCheck, result, primary, pad, y, inner, primaryW] {
             strengthCheck->hide();
             breachCheck->hide();
-            result->resize(pad, y, inner - primaryW - 16, 22);
+            result->resize(pad, y, inner - primaryW - 16, 44);
             result->show();
             primary->take_focus();
         };
